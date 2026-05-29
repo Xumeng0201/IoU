@@ -1,0 +1,9 @@
+[
+  {
+    "AllowedOrigins": ["http://localhost:1234", "http://127.0.0.1:1234"],
+    "AllowedMethods": ["GET", "PUT", "POST", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3000
+  }
+]
