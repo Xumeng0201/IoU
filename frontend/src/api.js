@@ -44,6 +44,8 @@ export const api = {
   createPair: (taskId, payload) => request(`/tasks/${taskId}/pairs`, { method: "POST", body: JSON.stringify(payload) }),
   saveAnnotations: (taskId, payload) =>
     request(`/tasks/${taskId}/annotations`, { method: "POST", body: JSON.stringify(payload) }),
+  detectDebugTargets: (formData) => request("/debug/target-detection", { method: "POST", body: formData }),
+  detectPairTargets: (pairId) => request(`/pairs/${pairId}/target-detection`, { method: "POST" }),
   submitTask: (id) => request(`/tasks/${id}/submit`, { method: "POST" }),
   reviewPair: (pairId, payload) => request(`/pairs/${pairId}/review`, { method: "POST", body: JSON.stringify(payload) }),
   uploadFile: (taskId, role, file, pairId, timeKey) => {

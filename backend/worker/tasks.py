@@ -19,6 +19,7 @@ from app.models import (
     TaskScore,
     TaskStatus,
 )
+from app.target_detector import detect_violation_target
 from worker.celery_app import celery_app
 
 
@@ -28,39 +29,94 @@ def _boxes_from_annotations(annotations: list[Annotation]) -> list[Box]:
 
 def _target_reference_boxes(
     annotations: list[Annotation],
-    image: ImageAsset | None,
     target_x: float | None,
     target_y: float | None,
     target_width: float | None,
     target_height: float | None,
 ) -> list[Box]:
-    image_width = float(image.width or 1) if image else 1.0
-    image_height = float(image.height or 1) if image else 1.0
+    if not _has_complete_target_frame(target_x, target_y, target_width, target_height):
+        return []
+
+    center_x = float(target_x)
+    center_y = float(target_y)
     boxes = []
     for item in annotations:
-        if target_x is not None and target_y is not None and target_width and target_height:
-            frame_left = float(target_x) - float(target_width) / 2
-            frame_top = float(target_y) - float(target_height) / 2
-            boxes.append(
-                Box(
-                    (item.x - frame_left) / float(target_width),
-                    (item.y - frame_top) / float(target_height),
-                    item.width / float(target_width),
-                    item.height / float(target_height),
-                )
+        boxes.append(
+            Box(
+                item.x - center_x,
+                item.y - center_y,
+                item.width,
+                item.height,
             )
-        else:
-            anchor_x = float(target_x) if target_x is not None else item.x + item.width / 2
-            anchor_y = float(target_y) if target_y is not None else item.y + item.height / 2
-            boxes.append(
-                Box(
-                    (item.x - anchor_x) / image_width,
-                    (item.y - anchor_y) / image_height,
-                    item.width / image_width,
-                    item.height / image_height,
-                )
-            )
+        )
     return boxes
+
+
+def _has_complete_target_frame(
+    target_x: float | None,
+    target_y: float | None,
+    target_width: float | None,
+    target_height: float | None,
+) -> bool:
+    return target_x is not None and target_y is not None and bool(target_width) and bool(target_height)
+
+
+def _offset_boxes_for_no_match(annotations: list[Annotation]) -> list[Box]:
+    return [Box(item.x + 10_000_000, item.y + 10_000_000, item.width, item.height) for item in annotations]
+
+
+def _store_target_frame(pair: TaskPair, role: ImageRole, frame: Box | None) -> None:
+    if frame is None:
+        center_x = center_y = width = height = None
+    else:
+        center_x = frame.x + frame.width / 2
+        center_y = frame.y + frame.height / 2
+        width = frame.width
+        height = frame.height
+
+    if role == ImageRole.gt:
+        pair.gt_target_x = center_x
+        pair.gt_target_y = center_y
+        pair.gt_target_width = width
+        pair.gt_target_height = height
+    else:
+        pair.vendor_target_x = center_x
+        pair.vendor_target_y = center_y
+        pair.vendor_target_width = width
+        pair.vendor_target_height = height
+
+
+def _maybe_detect_target(pair: TaskPair, role: ImageRole, annotations: list[Annotation]) -> None:
+    if role == ImageRole.gt and _has_complete_target_frame(
+        pair.gt_target_x,
+        pair.gt_target_y,
+        pair.gt_target_width,
+        pair.gt_target_height,
+    ):
+        return
+    if role == ImageRole.vendor and _has_complete_target_frame(
+        pair.vendor_target_x,
+        pair.vendor_target_y,
+        pair.vendor_target_width,
+        pair.vendor_target_height,
+    ):
+        return
+
+    image = _image_for_role(pair, role)
+    if image is None:
+        _store_target_frame(pair, role, None)
+        return
+
+    try:
+        detection = detect_violation_target(
+            read_object(image.object_key),
+            _boxes_from_annotations(annotations),
+            pair.task.scenario.name if pair.task.scenario else None,
+            pair.task.category.name if pair.task.category else None,
+        )
+    except Exception:
+        detection = None
+    _store_target_frame(pair, role, detection.frame if detection else None)
 
 
 def _image_for_role(pair: TaskPair, role: ImageRole) -> ImageAsset | None:
@@ -143,22 +199,39 @@ def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
         db.flush()
 
         if pair.task.reference_frame == "target":
-            gt_boxes = _target_reference_boxes(
-                gt_annotations,
-                _image_for_role(pair, ImageRole.gt),
+            _maybe_detect_target(pair, ImageRole.gt, gt_annotations)
+            _maybe_detect_target(pair, ImageRole.vendor, vendor_annotations)
+            db.flush()
+            has_gt_target = _has_complete_target_frame(
                 pair.gt_target_x,
                 pair.gt_target_y,
                 pair.gt_target_width,
                 pair.gt_target_height,
             )
-            vendor_boxes = _target_reference_boxes(
-                vendor_annotations,
-                _image_for_role(pair, ImageRole.vendor),
+            has_vendor_target = _has_complete_target_frame(
                 pair.vendor_target_x,
                 pair.vendor_target_y,
                 pair.vendor_target_width,
                 pair.vendor_target_height,
             )
+            if has_gt_target and has_vendor_target:
+                gt_boxes = _target_reference_boxes(
+                    gt_annotations,
+                    pair.gt_target_x,
+                    pair.gt_target_y,
+                    pair.gt_target_width,
+                    pair.gt_target_height,
+                )
+                vendor_boxes = _target_reference_boxes(
+                    vendor_annotations,
+                    pair.vendor_target_x,
+                    pair.vendor_target_y,
+                    pair.vendor_target_width,
+                    pair.vendor_target_height,
+                )
+            else:
+                gt_boxes = _boxes_from_annotations(gt_annotations)
+                vendor_boxes = _offset_boxes_for_no_match(vendor_annotations)
             match_mode = "image"
         else:
             gt_boxes = _boxes_from_annotations(gt_annotations)

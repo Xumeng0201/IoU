@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from io import BytesIO
 from pathlib import Path
 from time import sleep
@@ -16,8 +17,8 @@ from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db
 from app.deps import get_current_user
 from app.migrate import run_migrations
-from app.evaluator import Box
-from app.minio_client import ensure_bucket, presigned_get_url, presigned_put_url, put_object
+from app.evaluator import Box, detect_red_boxes
+from app.minio_client import ensure_bucket, presigned_get_url, presigned_put_url, put_object, read_object
 from app.models import (
     Annotation,
     AnnotationSource,
@@ -47,6 +48,9 @@ from app.schemas import (
     PresignUploadIn,
     PresignUploadOut,
     ScoreOut,
+    TargetDetectionOut,
+    TargetDetectionRoleOut,
+    TargetFrameIn,
     TaskCreate,
     TaskOut,
     TaskSummaryOut,
@@ -58,6 +62,7 @@ from app.schemas import (
 )
 from app.security import hash_password, verify_password
 from app.seed import seed_reference_data
+from app.target_detector import TargetDetection, detect_violation_target
 from worker.tasks import evaluate_pair, evaluate_pair_sync, recompute_task_score
 
 
@@ -315,6 +320,91 @@ def _set_image_size(image: ImageAsset, data: bytes | None = None, width: int | N
             image.height = img.height
     except Exception:
         pass
+
+
+def _frame_in_from_box(box: Box) -> TargetFrameIn:
+    return TargetFrameIn(x=box.x, y=box.y, width=box.width, height=box.height)
+
+
+def _target_detection_role_out(role: ImageRole, detection: TargetDetection | None) -> TargetDetectionRoleOut:
+    if detection is None:
+        return TargetDetectionRoleOut(role=role.value)
+    return TargetDetectionRoleOut(
+        role=role.value,
+        target_frame=_frame_in_from_box(detection.frame),
+        label=detection.label,
+        confidence=round(detection.confidence, 4),
+        model=detection.model,
+        prompts=detection.prompts,
+    )
+
+
+def _parse_boxes_json(raw: str | None) -> list[Box]:
+    if not raw:
+        return []
+    try:
+        rows = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="标识框数据不是合法 JSON") from exc
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=400, detail="标识框数据必须是数组")
+    boxes: list[Box] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        try:
+            boxes.append(
+                Box(
+                    float(item["x"]),
+                    float(item["y"]),
+                    float(item["width"]),
+                    float(item["height"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return boxes
+
+
+def _boxes_from_pair_annotations(pair: TaskPair, role: ImageRole, image_id: int | None = None) -> list[Box]:
+    return [
+        Box(item.x, item.y, item.width, item.height)
+        for item in pair.annotations
+        if item.role == role and (image_id is None or item.image_id == image_id)
+    ]
+
+
+def _store_target_detection(pair: TaskPair, role: ImageRole, detection: TargetDetection | None) -> None:
+    if detection is None:
+        center_x = center_y = width = height = None
+    else:
+        width = detection.frame.width
+        height = detection.frame.height
+        center_x = detection.frame.x + detection.frame.width / 2
+        center_y = detection.frame.y + detection.frame.height / 2
+
+    if role == ImageRole.gt:
+        pair.gt_target_x = center_x
+        pair.gt_target_y = center_y
+        pair.gt_target_width = width
+        pair.gt_target_height = height
+    else:
+        pair.vendor_target_x = center_x
+        pair.vendor_target_y = center_y
+        pair.vendor_target_width = width
+        pair.vendor_target_height = height
+
+
+def _detect_target_from_bytes(
+    image_bytes: bytes,
+    annotations: list[Box],
+    scenario_name: str | None,
+    category_name: str | None,
+) -> TargetDetection | None:
+    boxes = annotations
+    if not boxes:
+        boxes, _ = detect_red_boxes(image_bytes)
+    return detect_violation_target(image_bytes, boxes, scenario_name, category_name)
 
 
 @app.get("/health")
@@ -608,6 +698,7 @@ async def upload_file(
     db.execute(delete(Annotation).where(Annotation.pair_id == pair.id, Annotation.role == role))
     for old_image in [image for image in pair.images if image.role == role]:
         db.delete(old_image)
+    _store_target_detection(pair, role, None)
     db.flush()
 
     image = ImageAsset(
@@ -624,6 +715,83 @@ async def upload_file(
     _after_image_upload(task, pair)
     db.commit()
     return _image_out(image)
+
+
+@app.post(f"{settings.api_prefix}/debug/target-detection", response_model=TargetDetectionOut)
+async def detect_debug_targets(
+    gt_file: UploadFile = File(...),
+    vendor_file: UploadFile = File(...),
+    scenario_name: str | None = Form(None),
+    category_name: str | None = Form(None),
+    gt_boxes: str = Form("[]"),
+    vendor_boxes: str = Form("[]"),
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    gt_data = await gt_file.read()
+    vendor_data = await vendor_file.read()
+    gt_detection = _detect_target_from_bytes(gt_data, _parse_boxes_json(gt_boxes), scenario_name, category_name)
+    vendor_detection = _detect_target_from_bytes(vendor_data, _parse_boxes_json(vendor_boxes), scenario_name, category_name)
+    return TargetDetectionOut(
+        gt=_target_detection_role_out(ImageRole.gt, gt_detection),
+        vendor=_target_detection_role_out(ImageRole.vendor, vendor_detection),
+    )
+
+
+@app.post(f"{settings.api_prefix}/pairs/{{pair_id}}/target-detection", response_model=TargetDetectionOut)
+def detect_pair_targets(
+    pair_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    pair = _get_pair_or_404(db, pair_id)
+    task = db.get(EvaluationTask, pair.task_id)
+    if task is None or task.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="图片对不存在")
+    _ensure_task_editable(task)
+
+    detections: dict[ImageRole, TargetDetection | None] = {}
+    for role in (ImageRole.gt, ImageRole.vendor):
+        image = next((item for item in pair.images if item.role == role), None)
+        if image is None:
+            detections[role] = None
+            _store_target_detection(pair, role, None)
+            continue
+        image_data = read_object(image.object_key)
+        annotations = _boxes_from_pair_annotations(pair, role, image.id)
+        if not annotations:
+            red_boxes, size = detect_red_boxes(image_data)
+            image.width = image.width or size[0]
+            image.height = image.height or size[1]
+            db.add_all(
+                Annotation(
+                    pair_id=pair.id,
+                    image_id=image.id,
+                    role=role,
+                    source=AnnotationSource.auto,
+                    x=box.x,
+                    y=box.y,
+                    width=box.width,
+                    height=box.height,
+                )
+                for box in red_boxes
+            )
+            db.flush()
+            annotations = red_boxes
+        detection = detect_violation_target(
+            image_data,
+            annotations,
+            task.scenario.name if task.scenario else None,
+            task.category.name if task.category else None,
+        )
+        detections[role] = detection
+        _store_target_detection(pair, role, detection)
+
+    db.commit()
+    return TargetDetectionOut(
+        gt=_target_detection_role_out(ImageRole.gt, detections.get(ImageRole.gt)),
+        vendor=_target_detection_role_out(ImageRole.vendor, detections.get(ImageRole.vendor)),
+    )
 
 
 @app.post(f"{settings.api_prefix}/tasks/{{task_id}}/annotations", response_model=TaskOut)

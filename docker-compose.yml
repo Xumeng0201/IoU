@@ -52,6 +52,9 @@ services:
       MINIO_SECRET_KEY: minioadmin
       MINIO_BUCKET: iou-images
       CORS_ORIGINS: http://127.0.0.1:1234,http://localhost:1234
+      TARGET_MODEL_NAME: yolov8s-world.pt
+      TARGET_FALLBACK_MODEL_NAME: yolov8s.pt
+      YOLO_CONFIG_DIR: /tmp
     ports:
       - "8000:8000"
     restart: unless-stopped
@@ -76,6 +79,9 @@ services:
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
       MINIO_BUCKET: iou-images
+      TARGET_MODEL_NAME: yolov8s-world.pt
+      TARGET_FALLBACK_MODEL_NAME: yolov8s.pt
+      YOLO_CONFIG_DIR: /tmp
     restart: unless-stopped
 
   frontend:

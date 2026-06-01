@@ -144,6 +144,20 @@ class AnnotationSaveIn(BaseModel):
     source: Literal["manual", "auto"] = "manual"
 
 
+class TargetDetectionRoleOut(BaseModel):
+    role: Literal["gt", "vendor"]
+    target_frame: TargetFrameIn | None = None
+    label: str | None = None
+    confidence: float | None = None
+    model: str | None = None
+    prompts: list[str] = []
+
+
+class TargetDetectionOut(BaseModel):
+    gt: TargetDetectionRoleOut
+    vendor: TargetDetectionRoleOut
+
+
 class PairReviewIn(BaseModel):
     manual_result: Literal["TP", "FP", "FN", "pending"]
     reason: str | None = None

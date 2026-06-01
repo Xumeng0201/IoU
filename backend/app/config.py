@@ -24,6 +24,11 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://127.0.0.1:6380/0"
     cors_origins: str = "http://127.0.0.1:1234,http://localhost:1234"
+    target_model_name: str = "yolov8s-world.pt"
+    target_fallback_model_name: str = "yolov8s.pt"
+    target_model_conf: float = 0.18
+    target_fallback_model_conf: float = 0.12
+    target_model_imgsz: int = 1280
 
     @property
     def database_url(self) -> str:
