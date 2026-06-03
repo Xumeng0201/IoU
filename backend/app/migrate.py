@@ -35,12 +35,26 @@ def run_migrations() -> None:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE users ADD COLUMN updated_by_id INT NULL"))
                 conn.execute(text("UPDATE users SET updated_by_id = id WHERE updated_by_id IS NULL"))
+        if "avatar_key" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN avatar_key VARCHAR(512) NULL"))
 
     if "evaluation_tasks" in tables:
         with engine.begin() as conn:
             conn.execute(text("UPDATE evaluation_tasks SET status = 'draft' WHERE status = 'uploaded'"))
     if "task_pairs" in tables:
         columns = {column["name"] for column in inspector.get_columns("task_pairs")}
+        if "timestamp_text" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE task_pairs ADD COLUMN timestamp_text VARCHAR(64) NULL"))
+                conn.execute(
+                    text(
+                        "UPDATE task_pairs "
+                        "SET timestamp_text = time_key "
+                        "WHERE time_key REGEXP '^(20[0-9]{2}|[0-9]{2}):|^20[0-9]{2}[-_./年]'"
+                    )
+                )
+            columns.add("timestamp_text")
         with engine.begin() as conn:
             for column_name in (
                 "gt_target_x",
@@ -56,3 +70,23 @@ def run_migrations() -> None:
                     conn.execute(text(f"ALTER TABLE task_pairs ADD COLUMN {column_name} FLOAT NULL"))
         with engine.begin() as conn:
             conn.execute(text("UPDATE task_pairs SET status = 'draft' WHERE status = 'uploaded'"))
+
+    if "vendors" in tables:
+        columns = {column["name"] for column in inspector.get_columns("vendors")}
+        if "created_at" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE vendors ADD COLUMN created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP")
+                )
+        if "updated_at" not in columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "ALTER TABLE vendors ADD COLUMN updated_at DATETIME NOT NULL "
+                        "DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
+                    )
+                )
+                conn.execute(text("UPDATE vendors SET updated_at = created_at"))
+        if "updated_by_id" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE vendors ADD COLUMN updated_by_id INT NULL"))

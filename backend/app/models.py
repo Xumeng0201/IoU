@@ -57,6 +57,7 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    avatar_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(255))
     role: Mapped[UserRole] = mapped_column(SAEnum(UserRole, native_enum=False), default=UserRole.member, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -81,8 +82,14 @@ class Vendor(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     color: Mapped[str] = mapped_column(String(16), default="#1f7f78", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+    updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
     tasks: Mapped[list["EvaluationTask"]] = relationship(back_populates="vendor")
+    updated_by: Mapped["User | None"] = relationship("User", foreign_keys=[updated_by_id])
 
 
 class Scenario(Base):
@@ -142,6 +149,7 @@ class TaskPair(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     task_id: Mapped[int] = mapped_column(ForeignKey("evaluation_tasks.id"), nullable=False)
     time_key: Mapped[str | None] = mapped_column(String(64))
+    timestamp_text: Mapped[str | None] = mapped_column(String(64))
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[PairStatus] = mapped_column(SAEnum(PairStatus, native_enum=False), default=PairStatus.draft)
     iou: Mapped[float | None] = mapped_column(Float)

@@ -24,3 +24,31 @@ export function formatDateTime(value) {
     hour12: false,
   });
 }
+
+/** 任务默认名称后缀：YYYYMMDDHHmm（北京时间） */
+export function formatTaskNameTimestamp(date = new Date()) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-GB", {
+      timeZone: BEIJING_TZ,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    })
+      .formatToParts(date)
+      .map((part) => [part.type, part.value]),
+  );
+  return `${parts.year}${parts.month}${parts.day}${parts.hour}${parts.minute}`;
+}
+
+const TASK_NAME_PREFIX = {
+  single: "单组图片调试任务",
+  batch: "批量评测任务",
+};
+
+export function defaultTaskName(type) {
+  const prefix = TASK_NAME_PREFIX[type] || "任务";
+  return `${prefix}-${formatTaskNameTimestamp()}`;
+}

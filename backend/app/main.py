@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 from time import sleep
@@ -12,6 +14,7 @@ from PIL import Image
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, get_db
@@ -42,9 +45,11 @@ from app.schemas import (
     ConfirmUploadIn,
     ImageOut,
     OptionOut,
+    PairBulkCreate,
     PairCreate,
     PairOut,
     PairReviewIn,
+    PairUpdate,
     PresignUploadIn,
     PresignUploadOut,
     ScoreOut,
@@ -55,11 +60,17 @@ from app.schemas import (
     TaskOut,
     TaskSummaryOut,
     TaskUpdate,
+    TimestampOcrOut,
+    VendorCreate,
+    VendorOut,
+    VendorUpdate,
     LoginIn,
+    ProfileUpdate,
     UserCreate,
     UserOut,
     UserUpdate,
 )
+from app.timestamp_extractor import easyocr_available, extract_timestamp_result, warmup_easyocr
 from app.security import hash_password, verify_password
 from app.seed import seed_reference_data
 from app.target_detector import TargetDetection, detect_violation_target
@@ -98,6 +109,7 @@ def on_startup() -> None:
         ensure_bucket()
     except RuntimeError as exc:
         print(exc)
+    threading.Thread(target=warmup_easyocr, daemon=True, name="easyocr-warmup").start()
 
 
 def _task_query(db: Session):
@@ -154,6 +166,7 @@ def _pair_out(pair: TaskPair) -> PairOut:
     return PairOut(
         id=pair.id,
         time_key=pair.time_key,
+        timestamp_text=pair.timestamp_text,
         sort_order=pair.sort_order,
         status=pair.status.value,
         iou=pair.iou,
@@ -412,9 +425,98 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get(f"{settings.api_prefix}/vendors", response_model=list[OptionOut])
+@app.get(f"{settings.api_prefix}/vendors", response_model=list[VendorOut])
 def list_vendors(db: Session = Depends(get_db)):
-    return [OptionOut(id=item.id, name=item.name, color=item.color) for item in db.scalars(select(Vendor)).all()]
+    vendors = db.scalars(
+        select(Vendor).options(joinedload(Vendor.updated_by)).order_by(Vendor.id)
+    ).unique().all()
+    counts = {
+        vendor_id: count
+        for vendor_id, count in db.execute(
+            select(EvaluationTask.vendor_id, func.count()).where(EvaluationTask.vendor_id.is_not(None)).group_by(
+                EvaluationTask.vendor_id
+            )
+        ).all()
+    }
+    return [_vendor_out(item, int(counts.get(item.id, 0))) for item in vendors]
+
+
+def _vendor_out(vendor: Vendor, task_count: int = 0) -> VendorOut:
+    updater = vendor.updated_by.display_name if vendor.updated_by else None
+    return VendorOut(
+        id=vendor.id,
+        name=vendor.name,
+        color=vendor.color,
+        task_count=task_count,
+        created_at=vendor.created_at,
+        updated_at=vendor.updated_at,
+        updated_by=updater,
+    )
+
+
+@app.post(f"{settings.api_prefix}/vendors", response_model=VendorOut)
+def create_vendor(
+    payload: VendorCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    name = payload.name.strip()
+    exists = db.scalar(select(Vendor).where(Vendor.name == name))
+    if exists:
+        raise HTTPException(status_code=409, detail="厂商名称已存在")
+    vendor = Vendor(
+        name=name,
+        color=payload.color.strip() or "#1890ff",
+        updated_by_id=current_user.id,
+    )
+    db.add(vendor)
+    db.commit()
+    created = db.scalar(select(Vendor).options(joinedload(Vendor.updated_by)).where(Vendor.id == vendor.id))
+    return _vendor_out(created, 0)
+
+
+@app.patch(f"{settings.api_prefix}/vendors/{{vendor_id}}", response_model=VendorOut)
+def update_vendor(
+    vendor_id: int,
+    payload: VendorUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    vendor = db.get(Vendor, vendor_id)
+    if vendor is None:
+        raise HTTPException(status_code=404, detail="厂商不存在")
+    data = payload.model_dump(exclude_unset=True)
+    if "name" in data and data["name"] is not None:
+        name = data["name"].strip()
+        duplicate = db.scalar(select(Vendor).where(Vendor.name == name, Vendor.id != vendor_id))
+        if duplicate:
+            raise HTTPException(status_code=409, detail="厂商名称已存在")
+        vendor.name = name
+    if "color" in data and data["color"] is not None:
+        vendor.color = data["color"].strip() or vendor.color
+    vendor.updated_by_id = current_user.id
+    db.commit()
+    updated = db.scalar(select(Vendor).options(joinedload(Vendor.updated_by)).where(Vendor.id == vendor_id))
+    count = db.scalar(select(func.count()).where(EvaluationTask.vendor_id == vendor.id)) or 0
+    return _vendor_out(updated, int(count))
+
+
+@app.delete(f"{settings.api_prefix}/vendors/{{vendor_id}}")
+def delete_vendor(
+    vendor_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    vendor = db.get(Vendor, vendor_id)
+    if vendor is None:
+        raise HTTPException(status_code=404, detail="厂商不存在")
+    count = db.scalar(select(func.count()).where(EvaluationTask.vendor_id == vendor.id)) or 0
+    if count:
+        raise HTTPException(status_code=409, detail="该厂商已有评测任务，无法删除")
+    db.delete(vendor)
+    db.commit()
+    return {"ok": True}
 
 
 @app.get(f"{settings.api_prefix}/scenarios", response_model=list[OptionOut])
@@ -452,11 +554,28 @@ def _updater_label(user: User) -> str | None:
     return user.updated_by.display_name or user.updated_by.username
 
 
+def _avatar_url(user: User) -> str | None:
+    if not user.avatar_key:
+        return None
+    try:
+        return presigned_get_url(user.avatar_key, expires=timedelta(days=7))
+    except Exception:
+        return None
+
+
+def _avatar_object_key(user_id: int, file_name: str) -> str:
+    suffix = Path(file_name or "avatar.png").suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+        suffix = ".png"
+    return f"avatars/{user_id}/{uuid4().hex}{suffix}"
+
+
 def _user_out(user: User, task_count: int = 0) -> UserOut:
     return UserOut(
         id=user.id,
         username=user.username,
         display_name=user.display_name,
+        avatar_url=_avatar_url(user),
         role=user.role.value,
         is_active=user.is_active,
         created_at=user.created_at,
@@ -487,6 +606,59 @@ def auth_me(
         raise HTTPException(status_code=401, detail="无效用户")
     count = db.scalar(select(func.count()).where(EvaluationTask.user_id == user.id)) or 0
     return _user_out(user, int(count))
+
+
+@app.patch(f"{settings.api_prefix}/auth/me", response_model=UserOut)
+def update_profile(
+    payload: ProfileUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    user = db.get(User, current_user.id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="无效用户")
+    data = payload.model_dump(exclude_unset=True)
+    if "display_name" in data and data["display_name"] is not None:
+        user.display_name = data["display_name"].strip()
+    user.updated_by_id = current_user.id
+    db.commit()
+    updated = db.scalar(select(User).options(joinedload(User.updated_by)).where(User.id == user.id))
+    count = db.scalar(select(func.count()).where(EvaluationTask.user_id == user.id)) or 0
+    return _user_out(updated, int(count))
+
+
+ALLOWED_AVATAR_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"}
+MAX_AVATAR_BYTES = 2 * 1024 * 1024
+
+
+@app.post(f"{settings.api_prefix}/auth/me/avatar", response_model=UserOut)
+async def upload_avatar(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    user = db.get(User, current_user.id)
+    if user is None:
+        raise HTTPException(status_code=401, detail="无效用户")
+
+    content_type = (file.content_type or "image/png").lower()
+    if content_type not in ALLOWED_AVATAR_TYPES:
+        raise HTTPException(status_code=400, detail="仅支持 PNG、JPG、WEBP、GIF 图片")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="头像文件为空")
+    if len(data) > MAX_AVATAR_BYTES:
+        raise HTTPException(status_code=400, detail="头像不能超过 2MB")
+
+    object_key = _avatar_object_key(user.id, file.filename or "avatar.png")
+    put_object(object_key, data, content_type)
+    user.avatar_key = object_key
+    user.updated_by_id = current_user.id
+    db.commit()
+    updated = db.scalar(select(User).options(joinedload(User.updated_by)).where(User.id == user.id))
+    count = db.scalar(select(func.count()).where(EvaluationTask.user_id == user.id)) or 0
+    return _user_out(updated, int(count))
 
 
 @app.get(f"{settings.api_prefix}/users", response_model=list[UserOut])
@@ -626,9 +798,71 @@ def create_pair(
     pair = TaskPair(
         task_id=task.id,
         time_key=payload.time_key,
+        timestamp_text=payload.timestamp_text,
         sort_order=payload.sort_order if payload.sort_order is not None else len(task.pairs) + 1,
     )
     db.add(pair)
+    db.commit()
+    return _pair_out(_get_pair_or_404(db, pair.id))
+
+
+@app.post(f"{settings.api_prefix}/tasks/{{task_id}}/pairs/bulk", response_model=list[PairOut])
+def create_pairs_bulk(
+    task_id: int,
+    payload: PairBulkCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    task = _get_task_or_404(db, task_id, current_user)
+    _ensure_task_editable(task)
+    if not payload.pairs:
+        return []
+
+    created: list[TaskPair] = []
+    base_order = len(task.pairs)
+    for index, item in enumerate(payload.pairs, start=1):
+        pair = TaskPair(
+            task_id=task.id,
+            time_key=item.time_key,
+            timestamp_text=item.timestamp_text,
+            sort_order=item.sort_order if item.sort_order is not None else base_order + index,
+        )
+        db.add(pair)
+        created.append(pair)
+    db.flush()
+    created_ids = [pair.id for pair in created]
+    db.commit()
+
+    pairs = (
+        db.query(TaskPair)
+        .options(
+            selectinload(TaskPair.images),
+            selectinload(TaskPair.annotations),
+            selectinload(TaskPair.matches),
+        )
+        .filter(TaskPair.id.in_(created_ids))
+        .order_by(TaskPair.sort_order)
+        .all()
+    )
+    return [_pair_out(pair) for pair in pairs]
+
+
+@app.patch(f"{settings.api_prefix}/pairs/{{pair_id}}", response_model=PairOut)
+def update_pair(
+    pair_id: int,
+    payload: PairUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    pair = _get_pair_or_404(db, pair_id)
+    task = db.get(EvaluationTask, pair.task_id)
+    if task is None or task.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="图片对不存在")
+    _ensure_task_editable(task)
+
+    data = payload.model_dump(exclude_unset=True)
+    for field, value in data.items():
+        setattr(pair, field, value)
     db.commit()
     return _pair_out(_get_pair_or_404(db, pair.id))
 
@@ -715,6 +949,31 @@ async def upload_file(
     _after_image_upload(task, pair)
     db.commit()
     return _image_out(image)
+
+
+@app.get(f"{settings.api_prefix}/ocr/status")
+def ocr_status(current_user: User = Depends(get_current_user)):
+    del current_user
+    if easyocr_available():
+        return {"ready": True, "engine": "easyocr", "message": None}
+    return {
+        "ready": False,
+        "engine": "none",
+        "message": "EasyOCR 未就绪，请执行 docker compose build api && docker compose up -d api",
+    }
+
+
+@app.post(f"{settings.api_prefix}/ocr/timestamp", response_model=TimestampOcrOut)
+async def ocr_timestamp(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    del current_user
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="请上传图片文件")
+    result = await run_in_threadpool(extract_timestamp_result, data)
+    return TimestampOcrOut(**result)
 
 
 @app.post(f"{settings.api_prefix}/debug/target-detection", response_model=TargetDetectionOut)
@@ -884,6 +1143,27 @@ def submit_task(task_id: int, db: Session = Depends(get_db), current_user: User 
     task.status = TaskStatus.processing
     db.commit()
     return _task_out(_get_task_or_404(db, task.id, current_user))
+
+
+@app.post(f"{settings.api_prefix}/pairs/{{pair_id}}/evaluate", response_model=PairOut)
+def evaluate_pair_now(pair_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    pair = _get_pair_or_404(db, pair_id)
+    task = db.get(EvaluationTask, pair.task_id)
+    if task is None or task.user_id != current_user.id:
+        raise HTTPException(status_code=404, detail="图片对不存在")
+    if task.status == TaskStatus.completed:
+        raise HTTPException(status_code=403, detail="任务已完成，不可重新评测")
+    if task.status == TaskStatus.failed and pair.status != PairStatus.failed:
+        raise HTTPException(status_code=403, detail="任务已失败，仅允许重试失败的图片对")
+
+    roles = {image.role for image in pair.images}
+    if ImageRole.gt not in roles or ImageRole.vendor not in roles:
+        raise HTTPException(status_code=400, detail="请先上传标准答案图片和厂商告警图片")
+
+    evaluate_pair_sync(pair.id)
+    db.rollback()
+    db.expire_all()
+    return _pair_out(_get_pair_or_404(db, pair.id))
 
 
 @app.post(f"{settings.api_prefix}/pairs/{{pair_id}}/review", response_model=PairOut)

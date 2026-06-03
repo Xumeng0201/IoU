@@ -1,9 +1,9 @@
 <script setup>
-import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 
 import { clearSession, getSession, parseApiError, setSession } from "./auth";
 import { api, setCurrentUserId } from "./api";
-import { formatDateTime } from "./datetime";
+import { defaultTaskName, formatDateTime } from "./datetime";
 import LoginPage from "./LoginPage.vue";
 
 const authReady = ref(false);
@@ -36,6 +36,9 @@ const userListPage = ref(1);
 const userPageSize = ref(10);
 const userJumpPage = ref("");
 const userModalVisible = ref(false);
+const deleteModalVisible = ref(false);
+const deleteSubmitting = ref(false);
+const taskPendingDelete = ref(null);
 const showPassword = ref(false);
 const userFormError = ref("");
 const userForm = reactive({
@@ -45,6 +48,20 @@ const userForm = reactive({
   password: "",
   role: "member",
   is_active: true,
+});
+const vendorSearchKeyword = ref("");
+const vendorListPage = ref(1);
+const vendorPageSize = ref(10);
+const vendorJumpPage = ref("");
+const vendorModalVisible = ref(false);
+const vendorDeleteModalVisible = ref(false);
+const vendorDeleteSubmitting = ref(false);
+const vendorPendingDelete = ref(null);
+const vendorFormError = ref("");
+const vendorForm = reactive({
+  id: null,
+  name: "",
+  color: "#1890ff",
 });
 const uploadCanvas = ref(null);
 const taskListTableRef = ref(null);
@@ -61,11 +78,19 @@ const uploadDrag = reactive({
 const batchGtInput = ref(null);
 const batchVendorInput = ref(null);
 const batchUploading = ref(false);
+let batchOcrGeneration = 0;
+const MAX_BATCH_FILES_PER_ROLE = 100;
+const BATCH_UPLOAD_CONCURRENCY = 6;
 
 const batchState = reactive({
   gtImages: [],
   predImages: [],
   pairs: [],
+  progress: {
+    phase: "",
+    done: 0,
+    total: 0,
+  },
 });
 
 const singleDebug = reactive({
@@ -121,8 +146,28 @@ const navItems = [
   { key: "singleList", label: "单组图片调试", icon: "image" },
   { key: "batchList", label: "批量图片集评估", icon: "list" },
   { key: "rules", label: "规则", icon: "doc" },
-  { key: "settings", label: "用户管理", icon: "users" },
+  {
+    key: "systemSettings",
+    label: "系统设置",
+    icon: "settings",
+    children: [
+      { key: "settings", label: "用户管理", icon: "users" },
+      { key: "vendorSettings", label: "厂商管理", icon: "vendor" },
+    ],
+  },
 ];
+
+const navGroupOpen = ref(null);
+const accountMenuOpen = ref(false);
+const profileForm = reactive({
+  display_name: "",
+});
+const profileAvatarFile = ref(null);
+const profileAvatarPreview = ref("");
+const profileFormError = ref("");
+const profileSaving = ref(false);
+const avatarFileInput = ref(null);
+const headerAvatarBroken = ref(false);
 
 const currentUser = computed(
   () => sessionUser.value || users.value.find((item) => item.id === currentUserId.value) || null,
@@ -143,6 +188,18 @@ const userListTotalPages = computed(() => Math.max(1, Math.ceil(filteredUsers.va
 const paginatedUsers = computed(() => {
   const start = (userListPage.value - 1) * userPageSize.value;
   return filteredUsers.value.slice(start, start + userPageSize.value);
+});
+
+const filteredVendors = computed(() => {
+  const keyword = vendorSearchKeyword.value.trim().toLowerCase();
+  return vendors.value.filter((item) => !keyword || item.name.toLowerCase().includes(keyword));
+});
+
+const vendorListTotalPages = computed(() => Math.max(1, Math.ceil(filteredVendors.value.length / vendorPageSize.value)));
+
+const paginatedVendors = computed(() => {
+  const start = (vendorListPage.value - 1) * vendorPageSize.value;
+  return filteredVendors.value.slice(start, start + vendorPageSize.value);
 });
 
 const rankingRows = computed(() => {
@@ -244,6 +301,11 @@ const currentPairs = computed(() => selectedTask.value?.pairs || []);
 
 const batchScoreSummary = computed(() => {
   if (!batchState.pairs.length) return "未上传";
+  const hasJudgment = batchState.pairs.some((pair) => {
+    const counts = effectiveBatchPairCounts(pair);
+    return counts.TP + counts.FP + counts.FN > 0 || (pair.review && pair.review !== "AUTO");
+  });
+  if (!hasJudgment) return `${batchState.pairs.length} 组 / 待后台评测`;
   const summary = aggregateBatchScore();
   return `${batchState.pairs.length} 组 / F1 ${fmt(summary.f1)} / TP ${summary.tp} FP ${summary.fp} FN ${summary.fn}`;
 });
@@ -395,15 +457,15 @@ async function applyDebugUpload(role, file) {
     singleDebug.gtImage = imageData;
     singleDebug.gtImageId = null;
     singleDebug.gtBoxes = detectImageBoxes(imageData, "gt");
-    singleDebug.gtTargetFrame = null;
-    singleDebug.gtTargetCenter = null;
+    singleDebug.gtTargetFrame = fallbackTargetFrame("gt");
+    singleDebug.gtTargetCenter = frameCenter(singleDebug.gtTargetFrame);
     setDebugMode("gt");
   } else {
     singleDebug.vendorImage = imageData;
     singleDebug.vendorImageId = null;
     singleDebug.vendorBoxes = detectImageBoxes(imageData, "vendor");
-    singleDebug.vendorTargetFrame = null;
-    singleDebug.vendorTargetCenter = null;
+    singleDebug.vendorTargetFrame = fallbackTargetFrame("vendor");
+    singleDebug.vendorTargetCenter = frameCenter(singleDebug.vendorTargetFrame);
     setDebugMode("vendor");
   }
   calculateSingleDebug({ quiet: true });
@@ -544,9 +606,13 @@ function clearDebugBoxes() {
 function autoDetectDebugBoxes() {
   if (singleDebug.gtImage) {
     singleDebug.gtBoxes = detectImageBoxes(singleDebug.gtImage, "gt");
+    singleDebug.gtTargetFrame = fallbackTargetFrame("gt");
+    singleDebug.gtTargetCenter = frameCenter(singleDebug.gtTargetFrame);
   }
   if (singleDebug.vendorImage) {
     singleDebug.vendorBoxes = detectImageBoxes(singleDebug.vendorImage, "vendor");
+    singleDebug.vendorTargetFrame = fallbackTargetFrame("vendor");
+    singleDebug.vendorTargetCenter = frameCenter(singleDebug.vendorTargetFrame);
   }
   calculateSingleDebug({ quiet: true });
 }
@@ -568,6 +634,9 @@ function refreshDebugBoxMetadata() {
 
 function calculateSingleDebug(options = {}) {
   refreshDebugBoxMetadata();
+  if (form.reference_frame === "target") {
+    applyFallbackTargetFrames();
+  }
   singleDebug.comparisons = getIouComparisons();
   singleDebug.results = evaluateSingleDebug();
   singleDebug.score = scoreResults(singleDebug.results);
@@ -589,7 +658,7 @@ function getIouComparisons() {
   return singleDebug.gtBoxes.flatMap((gtBox, gtIndex) =>
     singleDebug.vendorBoxes.map((vendorBox, vendorIndex) => {
       const mappedVendorBox = projectBox(vendorBox.bbox, vendorImage, gtImage);
-      const overlap = debugPairIou(gtBox.bbox, vendorBox.bbox, gtImage, vendorImage);
+      const overlap = debugItemIou(gtBox, vendorBox, gtImage, vendorImage);
       return {
         gtIndex,
         vendorIndex,
@@ -616,7 +685,7 @@ function evaluateSingleDebug() {
   }));
   return evaluateAnnotationItems(gtItems, vendorItems, {
     iouFn: (gtItem, vendorItem) =>
-      debugPairIou(gtItem.bbox, vendorItem.originalBbox || vendorItem.bbox, gtImage, vendorImage),
+      debugItemIou(gtItem, vendorItem, gtImage, vendorImage),
     imageIouFn: (gtItem, vendorItem) => boxIou(gtItem.bbox, vendorItem.bbox),
   });
 }
@@ -696,15 +765,16 @@ function plateMatches(gtItem, vendorItem) {
   return gtItem.plate && gtItem.plate === vendorItem.plate;
 }
 
-function debugPairIou(gtBbox, vendorBbox, gtImage, vendorImage) {
+function debugItemIou(gtItem, vendorItem, gtImage, vendorImage) {
+  const vendorBbox = vendorItem.originalBbox || vendorItem.bbox;
   if (form.reference_frame === "image") {
-    return boxIou(gtBbox, projectBox(vendorBbox, vendorImage, gtImage));
+    return boxIou(gtItem.bbox, projectBox(vendorBbox, vendorImage, gtImage));
   }
   return targetReferenceIou(
-    gtBbox,
+    gtItem.bbox,
     vendorBbox,
-    targetFrameFor("gt"),
-    targetFrameFor("vendor"),
+    targetFrameForItem(gtItem, "gt"),
+    targetFrameForItem(vendorItem, "vendor"),
   );
 }
 
@@ -790,23 +860,23 @@ function targetFrameFor(role) {
   return role === "gt" ? singleDebug.gtTargetFrame : singleDebug.vendorTargetFrame;
 }
 
+function targetFrameForItem(item, role) {
+  if (item?.targetFrame) return item.targetFrame;
+  const globalFrame = targetFrameFor(role);
+  const boxes = role === "gt" ? singleDebug.gtBoxes : singleDebug.vendorBoxes;
+  if (boxes.length <= 1 && globalFrame) return globalFrame;
+  return bboxToFrame(item?.originalBbox || item?.bbox);
+}
+
 function primaryAlignmentPair() {
   if (!singleDebug.gtBoxes.length || !singleDebug.vendorBoxes.length || !singleDebug.gtImage || !singleDebug.vendorImage) {
-    return null;
-  }
-  if (form.reference_frame === "target" && (!singleDebug.gtTargetFrame || !singleDebug.vendorTargetFrame)) {
     return null;
   }
   let best = null;
   singleDebug.gtBoxes.forEach((gtBox) => {
     singleDebug.vendorBoxes.forEach((vendorBox) => {
       const categoryBonus = gtBox.category === vendorBox.category ? 1 : 0;
-      const score = categoryBonus + targetReferenceIou(
-        gtBox.bbox,
-        vendorBox.bbox,
-        targetFrameFor("gt"),
-        targetFrameFor("vendor"),
-      );
+      const score = categoryBonus + debugItemIou(gtBox, vendorBox, singleDebug.gtImage, singleDebug.vendorImage);
       if (!best || score > best.score) best = { gtBox, vendorBox, score };
     });
   });
@@ -818,8 +888,8 @@ function buildDebugCanvasLayout() {
   const vendorImage = singleDebug.vendorImage;
   const pair = primaryAlignmentPair();
   if (gtImage?.image && vendorImage?.image && pair) {
-    const gtCenter = frameCenter(targetFrameFor("gt"));
-    const vendorCenter = frameCenter(targetFrameFor("vendor"));
+    const gtCenter = frameCenter(targetFrameForItem(pair.gtBox, "gt"));
+    const vendorCenter = frameCenter(targetFrameForItem(pair.vendorBox, "vendor"));
     if (gtCenter && vendorCenter) {
       const vendorRawOffset = {
         x: gtCenter.x - vendorCenter.x,
@@ -885,15 +955,49 @@ function applyDetectedTarget(role, detection) {
   const frame = detection?.target_frame;
   const key = role === "gt" ? "gtTargetFrame" : "vendorTargetFrame";
   const centerKey = role === "gt" ? "gtTargetCenter" : "vendorTargetCenter";
+  const fallback = fallbackTargetFrame(role);
   singleDebug[key] = frame
-    ? {
-        x: Math.round(Number(frame.x)),
-        y: Math.round(Number(frame.y)),
-        width: Math.round(Number(frame.width)),
-        height: Math.round(Number(frame.height)),
-      }
-    : null;
+    ? normalizeTargetFrame(frame)
+    : fallback;
   singleDebug[centerKey] = frameCenter(singleDebug[key]);
+}
+
+function normalizeTargetFrame(frame) {
+  return {
+    x: Math.round(Number(frame.x)),
+    y: Math.round(Number(frame.y)),
+    width: Math.round(Number(frame.width)),
+    height: Math.round(Number(frame.height)),
+  };
+}
+
+function unionFrameFromBoxes(boxes) {
+  if (!boxes?.length) return null;
+  const x1 = Math.min(...boxes.map((box) => box.bbox[0]));
+  const y1 = Math.min(...boxes.map((box) => box.bbox[1]));
+  const x2 = Math.max(...boxes.map((box) => box.bbox[0] + box.bbox[2]));
+  const y2 = Math.max(...boxes.map((box) => box.bbox[1] + box.bbox[3]));
+  return {
+    x: Math.round(x1),
+    y: Math.round(y1),
+    width: Math.round(x2 - x1),
+    height: Math.round(y2 - y1),
+  };
+}
+
+function fallbackTargetFrame(role) {
+  return unionFrameFromBoxes(role === "gt" ? singleDebug.gtBoxes : singleDebug.vendorBoxes);
+}
+
+function applyFallbackTargetFrames() {
+  if (!singleDebug.gtTargetFrame) {
+    singleDebug.gtTargetFrame = fallbackTargetFrame("gt");
+    singleDebug.gtTargetCenter = frameCenter(singleDebug.gtTargetFrame);
+  }
+  if (!singleDebug.vendorTargetFrame) {
+    singleDebug.vendorTargetFrame = fallbackTargetFrame("vendor");
+    singleDebug.vendorTargetCenter = frameCenter(singleDebug.vendorTargetFrame);
+  }
 }
 
 function currentPairId() {
@@ -929,8 +1033,15 @@ async function detectSingleDebugTargets(options = {}) {
     applyDetectedTarget("vendor", detection?.vendor);
     calculateSingleDebug({ quiet: true });
     const ok = Boolean(singleDebug.gtTargetFrame && singleDebug.vendorTargetFrame);
+    const modelTargetOk = Boolean(detection?.gt?.target_frame && detection?.vendor?.target_frame);
     if (!options.quiet) {
-      setMessage(ok ? "违规目标已识别，已按目标参考系计算 IoU" : "未识别到完整违规目标，请检查图片清晰度或红框位置");
+      setMessage(
+        modelTargetOk
+          ? "违规目标已识别，已按目标参考系计算 IoU"
+          : ok
+            ? "未识别到完整违规目标，已使用红框作为目标参考系兜底"
+            : "未识别到完整违规目标，请检查图片清晰度或红框位置",
+      );
     }
     return ok;
   } catch (err) {
@@ -1029,6 +1140,9 @@ async function saveSingleSample(options = {}) {
     calculateSingleDebug({ quiet: true });
   }
   const finalEvaluation = calculateSingleDebug({ quiet: true });
+  if (pairId && singleDebug.gtImageId && singleDebug.vendorImageId) {
+    await api.evaluatePair(pairId);
+  }
   singleDebug.savedCases.unshift({
     id: task.id,
     name: form.name,
@@ -1561,7 +1675,7 @@ async function loadCategoriesForScenario(scenarioId) {
 }
 
 async function resetForm(type) {
-  form.name = type === "single" ? "上传样本-001" : "批量评测任务-001";
+  form.name = defaultTaskName(type);
   form.vendor_id = vendors.value[0]?.id || null;
   form.scenario_id = scenarios.value[0]?.id || null;
   await loadCategoriesForScenario(form.scenario_id);
@@ -1601,8 +1715,15 @@ function resetBatchState() {
   batchState.gtImages = [];
   batchState.predImages = [];
   batchState.pairs = [];
+  resetBatchProgress();
   if (batchGtInput.value) batchGtInput.value.value = "";
   if (batchVendorInput.value) batchVendorInput.value.value = "";
+}
+
+function resetBatchProgress() {
+  batchState.progress.phase = "";
+  batchState.progress.done = 0;
+  batchState.progress.total = 0;
 }
 
 function extractBatchTimeKey(fileName) {
@@ -1623,14 +1744,113 @@ function extractBatchTimeKey(fileName) {
   return "";
 }
 
-async function loadBatchImage(file) {
-  const imageData = await loadDebugImage(file);
-  const timeKey = extractBatchTimeKey(imageData.fileName);
+async function mapWithConcurrency(items, concurrency, worker) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await worker(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function loadBatchImage(file, { useTimestampOcr = false } = {}) {
+  let timestampText = extractBatchTimeKey(file.name);
+  let ocrMeta = null;
+  if (useTimestampOcr) {
+    try {
+      const result = await api.extractTimestamp(file);
+      ocrMeta = result;
+      if (result?.timestamp_text) {
+        timestampText = result.timestamp_text;
+      } else if (result?.message) {
+        ocrMeta = { ...result, fileName: file.name };
+      }
+    } catch (err) {
+      ocrMeta = { ok: false, message: parseApiError(err), fileName: file.name };
+    }
+  }
+  const fallbackKey = file.name.replace(/\.[^.]+$/, "");
   return {
-    ...imageData,
-    timeKey: timeKey || file.name.replace(/\.[^.]+$/, ""),
-    rawTimeKey: timeKey,
+    file,
+    fileName: file.name,
+    url: "",
+    image: null,
+    width: null,
+    height: null,
+    size: file.size,
+    timeKey: timestampText || fallbackKey,
+    timestampText,
+    rawTimeKey: timestampText,
+    ocrMeta,
+    ocrPending: false,
   };
+}
+
+function applyGtImageTimestamp(image, timestampText, ocrMeta) {
+  const fallbackKey = image.fileName.replace(/\.[^.]+$/, "");
+  image.timestampText = timestampText;
+  image.timeKey = timestampText || fallbackKey;
+  image.rawTimeKey = timestampText;
+  image.ocrMeta = ocrMeta;
+  buildBatchPairs();
+}
+
+async function recognizeGtTimestampsInBackground(images) {
+  const generation = ++batchOcrGeneration;
+  batchState.progress.phase = "识别时间戳";
+  batchState.progress.done = 0;
+  batchState.progress.total = images.length;
+  let success = 0;
+  let failed = 0;
+  try {
+    for (let index = 0; index < images.length; index += 1) {
+      if (generation !== batchOcrGeneration) return;
+      const image = images[index];
+      try {
+        const result = await api.extractTimestamp(image.file);
+        image.ocrPending = false;
+        if (result?.timestamp_text) {
+          applyGtImageTimestamp(image, result.timestamp_text, result);
+          success += 1;
+        } else {
+          image.ocrMeta = result?.message ? { ...result, fileName: image.fileName, ok: false } : null;
+          failed += 1;
+        }
+      } catch (err) {
+        image.ocrPending = false;
+        image.ocrMeta = { ok: false, message: parseApiError(err), fileName: image.fileName };
+        failed += 1;
+      }
+      batchState.progress.done = index + 1;
+      await scoreBatchPairsAsync();
+      await nextTick();
+    }
+    if (generation !== batchOcrGeneration) return;
+    buildBatchPairs();
+    await scoreBatchPairsAsync();
+    if (success === images.length) {
+      setMessage(`时间戳已全部识别（${success} 张）`);
+    } else if (failed > 0) {
+      setMessage(`${success} 张已识别时间戳，${failed} 张未识别，可手动填写`);
+    } else {
+      setMessage(`${success} 张已识别时间戳`);
+    }
+  } finally {
+    if (generation === batchOcrGeneration) {
+      batchState.progress.phase = "";
+      batchState.progress.done = 0;
+      batchState.progress.total = 0;
+    }
+  }
+}
+
+function warmupBatchOcr() {
+  api.ocrStatus().catch(() => {});
 }
 
 function compareBatchImages(a, b) {
@@ -1641,6 +1861,7 @@ function createBatchPair(gtImage, predImage, index) {
   return {
     id: `PAIR-${Date.now()}-${index}`,
     timeKey: gtImage?.timeKey || predImage?.timeKey || `第${index + 1}组`,
+    timestampText: gtImage?.timestampText || predImage?.timestampText || "",
     gtImage,
     predImage,
     results: [],
@@ -1763,6 +1984,17 @@ function evaluateBatchPair(pair) {
     );
   }
 
+  if (!gtImage.image || !predImage.image) {
+    return {
+      ...pair,
+      results: pair.results || [],
+      score: pair.score || scoreResults([]),
+      iou: pair.iou ?? null,
+      autoType: pair.autoType && pair.autoType !== "待计算" ? pair.autoType : "待后台评测",
+      reason: pair.reason && pair.reason !== "待计算" ? pair.reason : "保存后由后台 Worker 评测",
+    };
+  }
+
   const gtBoxes = detectImageBoxes(gtImage, "gt").map((box) => ({ ...box, category }));
   const vendorBoxes = detectImageBoxes(predImage, "vendor").map((box) => ({ ...box, category }));
 
@@ -1816,6 +2048,11 @@ function scoreBatchPairs() {
 }
 
 async function scoreBatchPairsAsync() {
+  const hasClientImages = batchState.pairs.some((pair) => pair.gtImage?.image || pair.predImage?.image);
+  if (!hasClientImages) {
+    batchState.pairs = batchState.pairs.map((pair) => evaluateBatchPair(pair));
+    return;
+  }
   const next = [];
   for (const pair of batchState.pairs) {
     next.push(evaluateBatchPair(pair));
@@ -1866,11 +2103,43 @@ function batchPairRowClass(pair) {
 
 async function handleBatchFiles(kind, event) {
   if (detailReadOnly.value) return;
-  const files = [...(event.target.files || [])];
+  const pickedFiles = [...(event.target.files || [])];
+  const files = pickedFiles.filter(isImageFile);
   if (!files.length) return;
+  if (pickedFiles.length !== files.length) {
+    setMessage("已忽略非图片文件");
+  }
+  if (files.length > MAX_BATCH_FILES_PER_ROLE) {
+    error.value = `单次最多上传 ${MAX_BATCH_FILES_PER_ROLE} 张图片，请拆分后重试`;
+    if (event.target) event.target.value = "";
+    return;
+  }
   batchUploading.value = true;
+  const useTimestampOcr = kind === "gt";
+  const progressPhase = useTimestampOcr ? "读取文件列表" : "读取文件列表";
+  batchState.progress.phase = progressPhase;
+  batchState.progress.done = 0;
+  batchState.progress.total = files.length;
   try {
-    const images = await Promise.all(files.map(loadBatchImage));
+    if (kind === "gt" && useTimestampOcr) {
+      const images = await mapWithConcurrency(files, 12, async (file) => {
+        const image = await loadBatchImage(file, { useTimestampOcr: false });
+        image.ocrPending = true;
+        batchState.progress.done += 1;
+        return image;
+      });
+      batchState.gtImages = images;
+      buildBatchPairs();
+      await scoreBatchPairsAsync();
+      setMessage(`已选择 ${images.length} 张标准答案图片，正在后台识别时间戳…`);
+      void recognizeGtTimestampsInBackground(images);
+      return;
+    }
+    const images = await mapWithConcurrency(files, 12, async (file) => {
+      const image = await loadBatchImage(file, { useTimestampOcr: false });
+      batchState.progress.done += 1;
+      return image;
+    });
     if (kind === "gt") {
       batchState.gtImages = images;
     } else {
@@ -1878,19 +2147,22 @@ async function handleBatchFiles(kind, event) {
     }
     buildBatchPairs();
     await scoreBatchPairsAsync();
-    setMessage(kind === "gt" ? `已选择 ${images.length} 张标准答案图片` : `已选择 ${images.length} 张厂商告警图片`);
+    if (kind === "gt") {
+      setMessage(`已选择 ${images.length} 张标准答案图片`);
+    } else {
+      setMessage(`已选择 ${images.length} 张厂商告警图片`);
+    }
   } catch (err) {
     error.value = parseApiError(err);
     setMessage("图片读取失败，请重试");
   } finally {
     batchUploading.value = false;
+    if (batchState.progress.phase === progressPhase) {
+      batchState.progress.phase = "";
+      batchState.progress.done = 0;
+      batchState.progress.total = 0;
+    }
   }
-}
-
-function clearBatchUpload() {
-  if (detailReadOnly.value) return;
-  resetBatchState();
-  setMessage("已清空批量上传记录");
 }
 
 function syncBatchFromTask(task) {
@@ -1921,6 +2193,9 @@ function syncBatchFromTask(task) {
       id: `PAIR-${pair.id}`,
       serverPairId: pair.id,
       timeKey: pair.time_key || `第${index + 1}组`,
+      timestampText: pair.timestamp_text || "",
+      originalTimeKey: pair.time_key || `第${index + 1}组`,
+      originalTimestampText: pair.timestamp_text || "",
       gtImage: gtAsset ? { fileName: gtAsset.file_name, url: gtAsset.url, width: gtAsset.width, height: gtAsset.height } : null,
       predImage: vendorAsset
         ? { fileName: vendorAsset.file_name, url: vendorAsset.url, width: vendorAsset.width, height: vendorAsset.height }
@@ -1939,106 +2214,176 @@ function syncBatchFromTask(task) {
 
 async function hydrateBatchFromTask(task) {
   syncBatchFromTask(task);
-  if (!batchState.pairs.length) return;
-
-  const needsImageLoad = batchState.pairs.some(
-    (pair) =>
-      (pair.gtImage?.url && !pair.gtImage?.image) || (pair.predImage?.url && !pair.predImage?.image),
-  );
-  if (!needsImageLoad) return;
-
-  for (const pair of batchState.pairs) {
-    if (pair.gtImage?.url && !pair.gtImage?.image) {
-      const loaded = await loadRemoteDebugImage({
-        url: pair.gtImage.url,
-        file_name: pair.gtImage.fileName,
-        width: pair.gtImage.width,
-        height: pair.gtImage.height,
-      });
-      if (loaded) {
-        pair.gtImage = { ...loaded, timeKey: pair.timeKey };
-      }
-    }
-    if (pair.predImage?.url && !pair.predImage?.image) {
-      const loaded = await loadRemoteDebugImage({
-        url: pair.predImage.url,
-        file_name: pair.predImage.fileName,
-        width: pair.predImage.width,
-        height: pair.predImage.height,
-      });
-      if (loaded) {
-        pair.predImage = { ...loaded, timeKey: pair.timeKey };
-      }
-    }
-  }
-
-  batchState.gtImages = batchState.pairs.map((pair) => pair.gtImage).filter(Boolean);
-  batchState.predImages = batchState.pairs.map((pair) => pair.predImage).filter(Boolean);
-
-  const needsRescore = batchState.pairs.some((pair) => pair.gtImage?.image || pair.predImage?.image);
-  if (needsRescore) {
-    await scoreBatchPairsAsync();
-  }
 }
 
 async function persistBatchTask({ submit = false, silent = false } = {}) {
   if (detailReadOnly.value) return;
-  await saveTask({ silent: true });
-  if (!batchState.pairs.length) return;
+  batchOcrGeneration += 1;
+  batchUploading.value = false;
+  batchState.progress.phase = "保存任务";
+  batchState.progress.done = 0;
+  batchState.progress.total = 0;
+  try {
+    const task = await saveTask({ silent: true, refreshList: false });
+    if (!task?.id) throw new Error("任务保存失败，请重新登录后再试");
+    if (!batchState.pairs.length) {
+      if (!silent) setMessage("任务已保存，请继续上传图片集");
+      return;
+    }
 
-  const task = selectedTask.value;
-  for (let index = 0; index < batchState.pairs.length; index += 1) {
-    const batchPair = batchState.pairs[index];
-    let pairId = batchPair.serverPairId || currentPairs.value[index]?.id;
-    if (!pairId) {
-      const created = await api.createPair(task.id, {
-        time_key: batchPair.timeKey || `第${index + 1}组`,
-        sort_order: index + 1,
+    const pairPayloads = [];
+    const pairIndexes = [];
+    for (let index = 0; index < batchState.pairs.length; index += 1) {
+      const batchPair = batchState.pairs[index];
+      let pairId = batchPair.serverPairId || currentPairs.value[index]?.id;
+      if (pairId) {
+        batchPair.serverPairId = pairId;
+      } else {
+        pairIndexes.push(index);
+        pairPayloads.push({
+          time_key: batchPair.timeKey || `第${index + 1}组`,
+          timestamp_text: batchPair.timestampText || null,
+          sort_order: index + 1,
+        });
+      }
+    }
+
+    if (pairPayloads.length) {
+      batchState.progress.phase = "创建图片对";
+      batchState.progress.done = 0;
+      batchState.progress.total = pairPayloads.length;
+      const createdPairs = await api.createPairs(task.id, { pairs: pairPayloads });
+      createdPairs.forEach((pair, createdIndex) => {
+        const batchIndex = pairIndexes[createdIndex];
+        if (batchState.pairs[batchIndex]) {
+          batchState.pairs[batchIndex].serverPairId = pair.id;
+          batchState.pairs[batchIndex].timeKey = pair.time_key || batchState.pairs[batchIndex].timeKey;
+          batchState.pairs[batchIndex].timestampText = pair.timestamp_text || "";
+          batchState.pairs[batchIndex].originalTimeKey = batchState.pairs[batchIndex].timeKey || "";
+          batchState.pairs[batchIndex].originalTimestampText = batchState.pairs[batchIndex].timestampText || "";
+        }
       });
-      pairId = created.id;
-      batchPair.serverPairId = pairId;
+      batchState.progress.done = pairPayloads.length;
     }
-    if (batchPair.gtImage?.file) {
-      await api.uploadFile(task.id, "gt", batchPair.gtImage.file, pairId, batchPair.timeKey);
+
+    const updateJobs = batchState.pairs.reduce((jobs, batchPair, index) => {
+      if (!batchPair.serverPairId) return jobs;
+      const nextTimeKey = batchPair.timeKey || `第${index + 1}组`;
+      const nextTimestampText = batchPair.timestampText || "";
+      if (nextTimeKey !== (batchPair.originalTimeKey || "") || nextTimestampText !== (batchPair.originalTimestampText || "")) {
+        jobs.push({
+          pairId: batchPair.serverPairId,
+          payload: {
+            time_key: nextTimeKey,
+            timestamp_text: nextTimestampText || null,
+            sort_order: index + 1,
+          },
+          batchPair,
+        });
+      }
+      return jobs;
+    }, []);
+
+    if (updateJobs.length) {
+      batchState.progress.phase = "更新时间戳";
+      batchState.progress.done = 0;
+      batchState.progress.total = updateJobs.length;
+      await mapWithConcurrency(updateJobs, BATCH_UPLOAD_CONCURRENCY, async (job) => {
+        const updated = await api.updatePair(job.pairId, job.payload);
+        job.batchPair.timeKey = updated.time_key || job.payload.time_key;
+        job.batchPair.timestampText = updated.timestamp_text || "";
+        job.batchPair.originalTimeKey = job.batchPair.timeKey || "";
+        job.batchPair.originalTimestampText = job.batchPair.timestampText || "";
+        batchState.progress.done += 1;
+      });
     }
-    if (batchPair.predImage?.file) {
-      await api.uploadFile(task.id, "vendor", batchPair.predImage.file, pairId, batchPair.timeKey);
+
+    const uploadJobs = [];
+    batchState.pairs.forEach((batchPair) => {
+      const pairId = batchPair.serverPairId;
+      if (!pairId) return;
+      if (batchPair.gtImage?.file) {
+        uploadJobs.push({ pairId, role: "gt", file: batchPair.gtImage.file, timeKey: batchPair.timeKey });
+      }
+      if (batchPair.predImage?.file) {
+        uploadJobs.push({ pairId, role: "vendor", file: batchPair.predImage.file, timeKey: batchPair.timeKey });
+      }
+    });
+
+    if (uploadJobs.length) {
+      batchUploading.value = true;
+      batchState.progress.phase = "上传图片";
+      batchState.progress.done = 0;
+      batchState.progress.total = uploadJobs.length;
+      await mapWithConcurrency(uploadJobs, BATCH_UPLOAD_CONCURRENCY, async (job) => {
+        await api.uploadFile(task.id, job.role, job.file, job.pairId, job.timeKey);
+        batchState.progress.done += 1;
+      });
+      batchUploading.value = false;
     }
-    if (batchPair.review && batchPair.review !== "AUTO") {
-      await api.reviewPair(pairId, { manual_result: batchPair.review, reason: batchPair.reason || "" });
+
+    for (const batchPair of batchState.pairs) {
+      const pairId = batchPair.serverPairId;
+      if (!pairId) continue;
+      if (batchPair.review && batchPair.review !== "AUTO") {
+        batchState.progress.phase = "保存人工复核";
+        await api.reviewPair(pairId, { manual_result: batchPair.review, reason: batchPair.reason || "" });
+      }
     }
-  }
-  await refreshTask();
-  if (submit) {
-    await api.submitTask(task.id);
+
+    batchState.progress.phase = "刷新任务";
+    batchState.progress.done = 0;
+    batchState.progress.total = 0;
     await refreshTask();
-  }
-  await loadTasks();
-  if (!silent) {
-    setMessage(submit ? "批量评测已保存并提交" : "任务已保存");
+    if (submit) {
+      batchState.progress.phase = "提交后台评测";
+      batchState.progress.done = 0;
+      batchState.progress.total = 0;
+      await api.submitTask(task.id);
+      await refreshTask();
+      setTimeout(refreshTask, 2500);
+    }
+    await loadTasks();
+    if (!silent) {
+      setMessage(submit ? "批量评测已保存并提交" : "任务已保存");
+    }
+  } finally {
+    batchUploading.value = false;
+    resetBatchProgress();
   }
 }
 
 async function scoreAndSaveBatchRecord() {
-  if (detailReadOnly.value) return;
+  if (detailReadOnly.value) return false;
   if (!batchState.gtImages.length && !batchState.predImages.length) {
     setMessage("请先上传标准答案图片集和厂商告警图片集");
-    return;
+    return false;
   }
   loading.value = true;
   try {
-    await scoreBatchPairsAsync();
+    const hasClientImages = batchState.pairs.some((pair) => pair.gtImage?.image || pair.predImage?.image);
+    if (hasClientImages) {
+      await scoreBatchPairsAsync();
+    }
     if (!batchState.pairs.length) {
       setMessage("请先上传标准答案图片集和厂商告警图片集");
-      return;
+      return false;
     }
     await persistBatchTask({ submit: true });
+    return true;
   } catch (err) {
     error.value = parseApiError(err);
     setMessage("批量保存失败，请检查后重试");
-    throw err;
+    return false;
   } finally {
     loading.value = false;
+  }
+}
+
+async function saveBatchDetailAndBack() {
+  const saved = await scoreAndSaveBatchRecord();
+  if (saved) {
+    backToList();
   }
 }
 
@@ -2081,11 +2426,117 @@ async function loadUsers() {
   users.value = await api.users();
 }
 
+async function loadVendors() {
+  vendors.value = await api.vendors();
+}
+
+function isNavItemActive(key) {
+  if (key === "settings") return activeView.value === "settings" || activeView.value === "userCreate";
+  if (key === "vendorSettings") return activeView.value === "vendorSettings" || activeView.value === "vendorCreate";
+  if (key === "singleList") {
+    return activeView.value === "singleList" || (activeView.value === "detail" && detailType.value === "single");
+  }
+  if (key === "batchList") {
+    return activeView.value === "batchList" || (activeView.value === "detail" && detailType.value === "batch");
+  }
+  return activeView.value === key;
+}
+
+function isNavGroupActive(item) {
+  return item.children?.some((child) => isNavItemActive(child.key)) ?? false;
+}
+
+function toggleNavGroup(key) {
+  navGroupOpen.value = navGroupOpen.value === key ? null : key;
+  accountMenuOpen.value = false;
+}
+
+function toggleAccountMenu(event) {
+  event.stopPropagation();
+  accountMenuOpen.value = !accountMenuOpen.value;
+  navGroupOpen.value = null;
+}
+
+function closeAccountMenu() {
+  accountMenuOpen.value = false;
+}
+
+function syncSessionUser(user) {
+  const next = {
+    id: user.id,
+    username: user.username,
+    display_name: user.display_name,
+    avatar_url: user.avatar_url || null,
+    role: user.role,
+    is_active: user.is_active,
+  };
+  sessionUser.value = next;
+  setSession(next);
+  headerAvatarBroken.value = false;
+}
+
+function openProfile() {
+  closeAccountMenu();
+  activeView.value = "profile";
+  profileForm.display_name = currentUser.value?.display_name || "";
+  profileAvatarFile.value = null;
+  profileAvatarPreview.value = currentUser.value?.avatar_url || "";
+  profileFormError.value = "";
+}
+
+function triggerAvatarUpload() {
+  avatarFileInput.value?.click();
+}
+
+function onAvatarFileChange(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    profileFormError.value = "请选择图片文件";
+    return;
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    profileFormError.value = "头像不能超过 2MB";
+    return;
+  }
+  profileAvatarFile.value = file;
+  profileAvatarPreview.value = URL.createObjectURL(file);
+  profileFormError.value = "";
+}
+
+function onHeaderAvatarError() {
+  headerAvatarBroken.value = true;
+}
+
+async function submitProfile() {
+  const displayName = profileForm.display_name.trim();
+  if (!displayName) {
+    profileFormError.value = "显示名不能为空";
+    return;
+  }
+  profileSaving.value = true;
+  profileFormError.value = "";
+  try {
+    let user = await api.updateProfile({ display_name: displayName });
+    if (profileAvatarFile.value) {
+      user = await api.uploadAvatar(profileAvatarFile.value);
+      profileAvatarFile.value = null;
+      if (avatarFileInput.value) avatarFileInput.value.value = "";
+    }
+    syncSessionUser(user);
+    profileAvatarPreview.value = user.avatar_url || profileAvatarPreview.value;
+    setMessage("个人资料已保存");
+  } catch (err) {
+    profileFormError.value = parseApiError(err);
+  } finally {
+    profileSaving.value = false;
+  }
+}
+
 async function enterApp(user, reloadTasks = true) {
-  sessionUser.value = user;
+  syncSessionUser(user);
   currentUserId.value = user.id;
   setCurrentUserId(user.id);
-  setSession(user);
   isAuthenticated.value = true;
   if (reloadTasks) {
     await loadOptions();
@@ -2251,7 +2702,118 @@ function goUserJumpPage() {
   userJumpPage.value = "";
 }
 
+function resetVendorForm() {
+  vendorForm.id = null;
+  vendorForm.name = "";
+  vendorForm.color = "#1890ff";
+  vendorFormError.value = "";
+}
+
+function openCreateVendorPage() {
+  resetVendorForm();
+  activeView.value = "vendorCreate";
+}
+
+function backToVendorList() {
+  vendorFormError.value = "";
+  activeView.value = "vendorSettings";
+}
+
+function cancelCreateVendor() {
+  resetVendorForm();
+  backToVendorList();
+}
+
+function openEditVendorModal(vendor) {
+  vendorForm.id = vendor.id;
+  vendorForm.name = vendor.name;
+  vendorForm.color = vendor.color || "#1890ff";
+  vendorFormError.value = "";
+  vendorModalVisible.value = true;
+}
+
+function closeVendorModal() {
+  vendorModalVisible.value = false;
+  vendorFormError.value = "";
+}
+
+function openDeleteVendorModal(vendor) {
+  vendorPendingDelete.value = vendor;
+  vendorDeleteModalVisible.value = true;
+}
+
+function closeDeleteVendorModal() {
+  if (vendorDeleteSubmitting.value) return;
+  vendorDeleteModalVisible.value = false;
+  vendorPendingDelete.value = null;
+}
+
+async function submitCreateVendor() {
+  vendorFormError.value = "";
+  const name = vendorForm.name.trim();
+  if (!name) {
+    vendorFormError.value = "请填写厂商名称";
+    return;
+  }
+  try {
+    await api.createVendor({ name, color: vendorForm.color || "#1890ff" });
+    setMessage("厂商已创建");
+    await loadVendors();
+    backToVendorList();
+  } catch (err) {
+    vendorFormError.value = parseApiError(err);
+  }
+}
+
+async function saveVendorModal() {
+  vendorFormError.value = "";
+  const name = vendorForm.name.trim();
+  if (!name) {
+    vendorFormError.value = "请填写厂商名称";
+    return;
+  }
+  try {
+    await api.updateVendor(vendorForm.id, { name, color: vendorForm.color || "#1890ff" });
+    setMessage(`厂商「${name}」已更新`);
+    closeVendorModal();
+    await loadVendors();
+    vendorListPage.value = 1;
+  } catch (err) {
+    vendorFormError.value = parseApiError(err);
+  }
+}
+
+async function confirmDeleteVendor() {
+  if (!vendorPendingDelete.value?.id) return;
+  vendorDeleteSubmitting.value = true;
+  try {
+    await api.deleteVendor(vendorPendingDelete.value.id);
+    setMessage(`厂商「${vendorPendingDelete.value.name}」已删除`);
+    closeDeleteVendorModal();
+    await loadVendors();
+    if (vendorListPage.value > vendorListTotalPages.value) {
+      vendorListPage.value = vendorListTotalPages.value;
+    }
+  } catch (err) {
+    error.value = parseApiError(err);
+  } finally {
+    vendorDeleteSubmitting.value = false;
+  }
+}
+
+function goVendorListPage(page) {
+  vendorListPage.value = Math.min(Math.max(1, page), vendorListTotalPages.value);
+}
+
+function goVendorJumpPage() {
+  const page = Number(vendorJumpPage.value);
+  if (!Number.isFinite(page) || page < 1) return;
+  goVendorListPage(page);
+  vendorJumpPage.value = "";
+}
+
 function logout() {
+  closeAccountMenu();
   isAuthenticated.value = false;
   sessionUser.value = null;
   currentUserId.value = null;
@@ -2288,6 +2850,20 @@ watch(filteredUsers, () => {
   }
 });
 
+watch(vendorSearchKeyword, () => {
+  vendorListPage.value = 1;
+});
+
+watch(vendorPageSize, () => {
+  vendorListPage.value = 1;
+});
+
+watch(filteredVendors, () => {
+  if (vendorListPage.value > vendorListTotalPages.value) {
+    vendorListPage.value = vendorListTotalPages.value;
+  }
+});
+
 async function loadTasks() {
   const [all, singles, batches] = await Promise.all([api.tasks(), api.tasks("single"), api.tasks("batch")]);
   allTasks.value = all;
@@ -2318,11 +2894,16 @@ async function applyTaskToForm(task) {
 
 async function openView(view) {
   activeView.value = view;
+  navGroupOpen.value = null;
+  accountMenuOpen.value = false;
   if (view === "singleList" || view === "batchList") {
     listPage.value = 1;
   }
   if (view === "settings") {
     await loadUsers();
+  }
+  if (view === "vendorSettings") {
+    await loadVendors();
   }
   if (view === "singleList" || view === "batchList" || view === "overview") {
     await loadTasks();
@@ -2388,7 +2969,10 @@ async function newTask(type) {
   selectedTask.value = null;
   await resetForm(type);
   if (type === "single") resetSingleDebug();
-  if (type === "batch") resetBatchState();
+  if (type === "batch") {
+    resetBatchState();
+    warmupBatchOcr();
+  }
   activeView.value = "detail";
 }
 
@@ -2398,7 +2982,10 @@ async function openTask(taskId, type, { readonly = false } = {}) {
   detailReadOnly.value = readonly || (preview ? isTaskViewOnly(preview.status) : false);
   if (preview) form.name = preview.name;
   if (type === "single") resetSingleDebug();
-  if (type === "batch") resetBatchState();
+  if (type === "batch") {
+    resetBatchState();
+    warmupBatchOcr();
+  }
   activeView.value = "detail";
   detailLoading.value = true;
 
@@ -2429,7 +3016,7 @@ function openTaskEdit(taskId, type) {
   return openTask(taskId, type, { readonly: false });
 }
 
-async function saveTask({ silent = false } = {}) {
+async function saveTask({ silent = false, refreshList = true } = {}) {
   if (detailReadOnly.value) return null;
   form.iou_threshold = normalizeIouThreshold(form.iou_threshold);
   const payload = {
@@ -2446,7 +3033,7 @@ async function saveTask({ silent = false } = {}) {
   selectedTask.value = selectedTask.value?.id
     ? await api.updateTask(selectedTask.value.id, payload)
     : await api.createTask(payload);
-  await loadTasks();
+  if (refreshList) await loadTasks();
   if (!silent) setMessage("任务已保存");
   return selectedTask.value;
 }
@@ -2455,10 +3042,31 @@ async function ensureTask() {
   return selectedTask.value?.id ? selectedTask.value : saveTask();
 }
 
-async function removeTask(taskId) {
-  await api.deleteTask(taskId);
-  await loadTasks();
-  setMessage("任务已删除");
+function openDeleteTaskModal(task) {
+  taskPendingDelete.value = task;
+  deleteModalVisible.value = true;
+}
+
+function closeDeleteTaskModal() {
+  if (deleteSubmitting.value) return;
+  deleteModalVisible.value = false;
+  taskPendingDelete.value = null;
+}
+
+async function confirmDeleteTask() {
+  if (!taskPendingDelete.value || deleteSubmitting.value) return;
+  deleteSubmitting.value = true;
+  try {
+    await api.deleteTask(taskPendingDelete.value.id);
+    await loadTasks();
+    setMessage("任务已删除");
+    deleteModalVisible.value = false;
+    taskPendingDelete.value = null;
+  } catch (err) {
+    error.value = parseApiError(err);
+  } finally {
+    deleteSubmitting.value = false;
+  }
 }
 
 async function addPair() {
@@ -2527,6 +3135,7 @@ async function cancelDetail() {
 
 async function saveDetailAndBack() {
   if (detailReadOnly.value) return;
+  const hadSingleImage = detailType.value === "single" && Boolean(singleDebug.gtImage || singleDebug.vendorImage);
   const hadBatchPairs = detailType.value === "batch" && batchState.pairs.length > 0;
   if (detailType.value === "batch" && !hadBatchPairs) {
     setMessage("请先上传图片集；仅保存表单不会保留评测结果");
@@ -2541,7 +3150,11 @@ async function saveDetailAndBack() {
       await saveTask({ silent: true });
     }
     backToList();
-    setMessage(hadBatchPairs ? "任务已保存" : "任务信息已保存，请上传图片集后再次保存");
+    if (detailType.value === "single") {
+      setMessage(hadSingleImage ? "任务已保存并评测" : "任务信息已保存，请上传图片后再次保存");
+    } else {
+      setMessage(hadBatchPairs ? "任务已保存" : "任务信息已保存，请上传图片集后再次保存");
+    }
   } catch (err) {
     error.value = parseApiError(err);
     setMessage("保存失败，请检查图片和网络后重试");
@@ -2561,6 +3174,11 @@ function statusLabel(status) {
 
 onMounted(() => {
   restoreSession();
+  document.addEventListener("click", closeAccountMenu);
+});
+
+onUnmounted(() => {
+  document.removeEventListener("click", closeAccountMenu);
 });
 </script>
 
@@ -2578,29 +3196,70 @@ onMounted(() => {
   <header class="shell-header">
     <div class="brand">
       <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24">
-          <path d="M12 3v18M5 6h14M6 6l-3 6h6L6 6Zm12 0-3 6h6l-3-6ZM7 21h10M9 3h6" />
-        </svg>
+        <img src="/logo.png" alt="" width="40" height="40" />
       </div>
       <strong>视觉大模型场景验证效果评测平台</strong>
     </div>
     <nav class="top-nav">
-      <button
-        v-for="item in navItems"
-        :key="item.key"
-        :class="{ active: activeView === item.key || activeView === 'userCreate' && item.key === 'settings' || (activeView === 'detail' && ((item.key === 'singleList' && detailType === 'single') || (item.key === 'batchList' && detailType === 'batch'))) }"
-        @click="openView(item.key)"
-      >
-        <span class="nav-icon" :data-icon="item.icon"></span>
-        {{ item.label }}
-      </button>
-    </nav>
-    <div class="header-account">
-      <template v-if="currentUser">
-        <span class="header-avatar" aria-hidden="true">{{ currentUser.display_name.slice(0, 1) }}</span>
-        <span class="header-username">{{ currentUser.username }}</span>
+      <template v-for="item in navItems" :key="item.key">
+        <div
+          v-if="item.children?.length"
+          class="nav-dropdown"
+          :class="{ active: isNavGroupActive(item), open: navGroupOpen === item.key }"
+        >
+          <button type="button" class="nav-dropdown-trigger" @click="toggleNavGroup(item.key)">
+            <span class="nav-icon" :data-icon="item.icon"></span>
+            {{ item.label }}
+            <span class="nav-dropdown-caret" aria-hidden="true"></span>
+          </button>
+          <div class="nav-dropdown-menu">
+            <button
+              v-for="child in item.children"
+              :key="child.key"
+              type="button"
+              :class="{ active: isNavItemActive(child.key) }"
+              @click="openView(child.key)"
+            >
+              <span class="nav-icon" :data-icon="child.icon"></span>
+              {{ child.label }}
+            </button>
+          </div>
+        </div>
+        <button
+          v-else
+          type="button"
+          :class="{ active: isNavItemActive(item.key) }"
+          @click="openView(item.key)"
+        >
+          <span class="nav-icon" :data-icon="item.icon"></span>
+          {{ item.label }}
+        </button>
       </template>
-      <button type="button" class="header-logout" @click="logout">退出登录</button>
+    </nav>
+    <div v-if="currentUser" class="header-account" :class="{ open: accountMenuOpen }">
+      <button type="button" class="header-account-trigger" @click="toggleAccountMenu">
+        <span class="header-avatar" aria-hidden="true">
+          <img
+            v-if="currentUser.avatar_url && !headerAvatarBroken"
+            :src="currentUser.avatar_url"
+            alt=""
+            @error="onHeaderAvatarError"
+          />
+          <template v-else>{{ currentUser.display_name.slice(0, 1) }}</template>
+        </span>
+        <span class="header-username">{{ currentUser.display_name }}</span>
+        <span class="header-account-caret" aria-hidden="true"></span>
+      </button>
+      <div class="header-account-menu" @click.stop>
+        <button type="button" class="header-account-menu-item" @click="openProfile">
+          <span class="header-menu-icon header-menu-icon--profile" aria-hidden="true"></span>
+          个人中心
+        </button>
+        <button type="button" class="header-account-menu-item" @click="logout">
+          <span class="header-menu-icon header-menu-icon--logout" aria-hidden="true"></span>
+          退出登录
+        </button>
+      </div>
     </div>
   </header>
 
@@ -2783,17 +3442,61 @@ onMounted(() => {
                 <td class="col-center time-cell">{{ formatDateTime(task.updated_at) }}</td>
                 <td class="col-center">{{ task.user_name || "-" }}</td>
                 <td class="col-center user-actions-cell">
-                  <div class="user-actions">
-                    <button type="button" class="link-btn" @click="openTaskView(task.id, task.task_type)">查看</button>
+                  <div class="user-actions task-row-actions">
+                    <button
+                      type="button"
+                      class="icon-action-btn icon-action-btn-view"
+                      title="查看"
+                      aria-label="查看"
+                      @click="openTaskView(task.id, task.task_type)"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                        />
+                        <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="2" />
+                      </svg>
+                    </button>
                     <button
                       v-if="canEditTask(task.status)"
                       type="button"
-                      class="link-btn"
+                      class="icon-action-btn icon-action-btn-edit"
+                      title="编辑"
+                      aria-label="编辑"
                       @click="openTaskEdit(task.id, task.task_type)"
                     >
-                      编辑
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M4 20h4l10-10-4-4L4 16v4Z"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linejoin="round"
+                        />
+                        <path d="m14 6 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                      </svg>
                     </button>
-                    <button type="button" class="link-btn link-btn-danger" @click="removeTask(task.id)">删除</button>
+                    <button
+                      type="button"
+                      class="icon-action-btn icon-action-btn-danger"
+                      title="删除"
+                      aria-label="删除"
+                      @click="openDeleteTaskModal(task)"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M4 7h16M9 7V5h6v2M7 7l1 12h8l1-12"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -2855,19 +3558,28 @@ onMounted(() => {
     <section v-else-if="activeView === 'detail'" class="view">
       <section class="panel detail-title">
         <div class="detail-heading">
-          <button class="icon-back-btn" type="button" aria-label="返回列表" title="返回列表" @click="cancelDetail">
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M14.5 6.5 9 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
           <div class="detail-panel-head">
             <h1>{{ detailPageTitle }}</h1>
           </div>
         </div>
         <div class="detail-actions">
-          <button type="button" class="ghost-btn" @click="cancelDetail">{{ detailReadOnly ? "返回" : "取消" }}</button>
+          <button type="button" class="back-list-btn" @click="cancelDetail">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M14.5 6.5 9 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            返回列表
+          </button>
           <button
-            v-if="!detailReadOnly"
+            v-if="!detailReadOnly && detailType === 'batch'"
+            type="button"
+            class="primary-btn"
+            :disabled="loading || batchUploading"
+            @click="saveBatchDetailAndBack"
+          >
+            {{ loading ? (batchState.progress.phase || "保存中...") : "批量计算并保存" }}
+          </button>
+          <button
+            v-else-if="!detailReadOnly"
             type="button"
             class="primary-btn"
             :disabled="loading || batchUploading"
@@ -3069,12 +3781,6 @@ onMounted(() => {
                 <input v-model="form.name" type="text" placeholder="如 车身广告-公交车-批量评测" />
               </label>
               <label>
-                违规场景
-                <select v-model="form.scenario_id" @change="onScenarioChange">
-                  <option v-for="item in scenarios" :key="item.id" :value="item.id">{{ item.name }}</option>
-                </select>
-              </label>
-              <label>
                 摄像头点位
                 <input v-model="form.camera_point" type="text" placeholder="如 南沙窝桥桥区东向南左桥处" />
               </label>
@@ -3082,6 +3788,12 @@ onMounted(() => {
                 厂商
                 <select v-model="form.vendor_id">
                   <option v-for="item in vendors" :key="item.id" :value="item.id">{{ item.name }}</option>
+                </select>
+              </label>
+              <label>
+                违规场景
+                <select v-model="form.scenario_id" @change="onScenarioChange">
+                  <option v-for="item in scenarios" :key="item.id" :value="item.id">{{ item.name }}</option>
                 </select>
               </label>
               <label>
@@ -3116,10 +3828,10 @@ onMounted(() => {
                   type="file"
                   accept="image/*"
                   multiple
-                  :disabled="batchUploading"
+                  :disabled="batchUploading || loading"
                   @change="handleBatchFiles('gt', $event)"
                 />
-                <small v-if="batchState.gtImages.length">{{ batchState.gtImages.length }} 个文件</small>
+                <small>{{ batchState.gtImages.length ? `${batchState.gtImages.length} 个文件` : `单次最多 ${MAX_BATCH_FILES_PER_ROLE} 张` }}</small>
               </label>
               <label class="file-control">
                 <span>厂商告警图片集</span>
@@ -3128,34 +3840,20 @@ onMounted(() => {
                   type="file"
                   accept="image/*"
                   multiple
-                  :disabled="batchUploading"
+                  :disabled="batchUploading || loading"
                   @change="handleBatchFiles('vendor', $event)"
                 />
-                <small v-if="batchState.predImages.length">{{ batchState.predImages.length }} 个文件</small>
+                <small>{{ batchState.predImages.length ? `${batchState.predImages.length} 个文件` : `单次最多 ${MAX_BATCH_FILES_PER_ROLE} 张` }}</small>
               </label>
             </div>
 
-            <div class="batch-actions">
-              <p v-if="batchUploading" class="batch-progress-hint">正在读取图片并计算评测结果，请稍候…</p>
-              <button
-                v-if="!detailReadOnly"
-                type="button"
-                class="primary-btn"
-                :disabled="loading || batchUploading"
-                @click="scoreAndSaveBatchRecord"
-              >
-                批量计算并保存
-              </button>
-              <button
-                v-if="!detailReadOnly"
-                type="button"
-                class="ghost-btn"
-                :disabled="batchUploading"
-                @click="clearBatchUpload"
-              >
-                清空批量记录
-              </button>
-            </div>
+            <p
+              v-if="batchUploading || batchState.progress.phase"
+              class="batch-progress-hint batch-actions-hint"
+            >
+              {{ batchState.progress.phase || "处理中" }}
+              <template v-if="batchState.progress.total">：{{ batchState.progress.done }} / {{ batchState.progress.total }}</template>
+            </p>
 
             <div class="table-wrap batch-table-wrap">
               <table class="batch-results-table">
@@ -3176,8 +3874,9 @@ onMounted(() => {
                     <td class="col-index">{{ index + 1 }}</td>
                     <td>
                       <input
-                        v-model="pair.timeKey"
+                        v-model="pair.timestampText"
                         class="time-key-input"
+                        placeholder="上传标准答案图后自动识别"
                         :readonly="detailReadOnly"
                       />
                     </td>
@@ -3268,7 +3967,24 @@ onMounted(() => {
                 <td class="col-center">{{ user.updated_by || "-" }}</td>
                 <td class="col-center user-actions-cell">
                   <div class="user-actions">
-                    <button type="button" class="link-btn" @click="openEditUserModal(user)">编辑</button>
+                    <button
+                      type="button"
+                      class="icon-action-btn icon-action-btn-edit"
+                      title="编辑"
+                      aria-label="编辑"
+                      @click="openEditUserModal(user)"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M4 20h4l10-10-4-4L4 16v4Z"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linejoin="round"
+                        />
+                        <path d="m14 6 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                      </svg>
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -3393,14 +4109,392 @@ onMounted(() => {
       </section>
     </section>
 
-    <section v-else-if="activeView === 'rules'" class="view">
-      <section class="panel rules-panel">
-        <small>RULES</small>
-        <h1>评测规则</h1>
-        <p>系统按违规场景、摄像头点位、厂商和图片对保存评测记录。每个图片对由标准答案图片和厂商告警图片组成，Worker 自动识别红色标识框并按 IoU 阈值匹配。</p>
-        <p>匹配成功计为 TP，厂商多报计为 FP，厂商漏报计为 FN。Precision = TP / (TP + FP)，Recall = TP / (TP + FN)，F1 = 2PR / (P + R)。指标统一以两位小数展示。</p>
-        <p>参考系默认为目标参考系，用于减轻同一帧图片因截图尺寸、方向或画面位置偏移导致的绝对坐标差异。</p>
+    <section v-else-if="activeView === 'vendorSettings'" class="view user-mgmt-view">
+      <section class="user-list-card">
+        <div class="user-list-toolbar">
+          <h1 class="user-list-title">厂商列表</h1>
+          <div class="user-list-actions">
+            <button type="button" class="btn-add-user" @click="openCreateVendorPage">+ 新增厂商</button>
+            <label class="user-search">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M10.5 18a7.5 7.5 0 1 1 0-15 7.5 7.5 0 0 1 0 15Zm8.2 2.3-3.4-3.4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+              </svg>
+              <input v-model="vendorSearchKeyword" type="search" placeholder="搜索厂商名称" autocomplete="off" />
+            </label>
+          </div>
+        </div>
+
+        <div class="user-table-wrap">
+          <table class="user-mgmt-table">
+            <thead>
+              <tr>
+                <th class="col-index">序号</th>
+                <th class="col-user">厂商</th>
+                <th class="col-center">标识色</th>
+                <th class="col-center">关联任务数</th>
+                <th class="col-center">创建时间</th>
+                <th class="col-center">更新时间</th>
+                <th class="col-center">更新人</th>
+                <th class="col-center">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(vendor, index) in paginatedVendors" :key="vendor.id">
+                <td class="col-index">{{ listRowIndex(vendorListPage, vendorPageSize, index) }}</td>
+                <td class="col-user">
+                  <div class="user-cell">
+                    <strong>{{ vendor.name }}</strong>
+                  </div>
+                </td>
+                <td class="col-center">
+                  <span class="vendor-color-chip">
+                    <span class="dot" :style="{ background: vendor.color || '#1890ff' }"></span>
+                    {{ vendor.color || "-" }}
+                  </span>
+                </td>
+                <td class="col-center">{{ vendor.task_count || 0 }}</td>
+                <td class="col-center time-cell">{{ formatDateTime(vendor.created_at) }}</td>
+                <td class="col-center time-cell">{{ formatDateTime(vendor.updated_at) }}</td>
+                <td class="col-center">{{ vendor.updated_by || "-" }}</td>
+                <td class="col-center user-actions-cell">
+                  <div class="user-actions">
+                    <button
+                      type="button"
+                      class="icon-action-btn icon-action-btn-edit"
+                      title="编辑"
+                      aria-label="编辑"
+                      @click="openEditVendorModal(vendor)"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M4 20h4l10-10-4-4L4 16v4Z"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linejoin="round"
+                        />
+                        <path d="m14 6 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-action-btn icon-action-btn-danger"
+                      title="删除"
+                      aria-label="删除"
+                      @click="openDeleteVendorModal(vendor)"
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          d="M4 7h16M9 7V5h6v2M10 11v6M14 11v6M6 7l1 14h10l1-14"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </td>
+              </tr>
+              <tr v-if="!filteredVendors.length">
+                <td colspan="8" class="empty">暂无厂商，点击「新增厂商」创建。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-if="filteredVendors.length" class="user-list-footer">
+          <span>当前筛选结果 {{ filteredVendors.length }} 条</span>
+          <div class="user-pagination">
+            <button type="button" class="page-btn" :disabled="vendorListPage <= 1" @click="goVendorListPage(vendorListPage - 1)">
+              ‹
+            </button>
+            <button
+              v-for="page in vendorListTotalPages"
+              :key="page"
+              type="button"
+              class="page-btn"
+              :class="{ active: page === vendorListPage }"
+              @click="goVendorListPage(page)"
+            >
+              {{ page }}
+            </button>
+            <button
+              type="button"
+              class="page-btn"
+              :disabled="vendorListPage >= vendorListTotalPages"
+              @click="goVendorListPage(vendorListPage + 1)"
+            >
+              ›
+            </button>
+            <label class="page-size">
+              每页条数:
+              <select v-model.number="vendorPageSize">
+                <option :value="10">10</option>
+                <option :value="20">20</option>
+                <option :value="50">50</option>
+              </select>
+            </label>
+            <label class="page-jump">
+              跳至
+              <input v-model="vendorJumpPage" type="number" min="1" :max="vendorListTotalPages" @keyup.enter="goVendorJumpPage" />
+              页
+            </label>
+          </div>
+        </div>
       </section>
+    </section>
+
+    <section v-else-if="activeView === 'vendorCreate'" class="view user-create-view">
+      <section class="user-create-card">
+        <header class="user-create-head">
+          <div class="user-create-intro">
+            <small class="user-create-tag">NEW VENDOR</small>
+            <h1>新增厂商</h1>
+          </div>
+          <button type="button" class="back-list-btn" @click="backToVendorList">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M14.5 6.5 9 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            返回列表
+          </button>
+        </header>
+
+        <form class="user-create-form" @submit.prevent="submitCreateVendor">
+          <div class="user-create-fields">
+            <input
+              v-model="vendorForm.name"
+              type="text"
+              class="user-create-input"
+              placeholder="厂商名称，如 厂商 E"
+              autocomplete="off"
+            />
+            <label class="user-create-input vendor-color-field">
+              <span>标识色</span>
+              <input v-model="vendorForm.color" type="color" aria-label="厂商标识色" />
+              <input v-model="vendorForm.color" type="text" placeholder="#1890ff" autocomplete="off" />
+            </label>
+          </div>
+          <p v-if="vendorFormError" class="form-error user-create-error">{{ vendorFormError }}</p>
+          <div class="user-create-actions">
+            <button type="submit" class="btn-create-user">创建厂商</button>
+            <button type="button" class="ghost-btn user-create-cancel" @click="cancelCreateVendor">取消</button>
+          </div>
+        </form>
+      </section>
+    </section>
+
+    <section v-else-if="activeView === 'profile'" class="view profile-view">
+      <div class="profile-shell">
+        <section class="profile-card">
+          <header class="profile-head">
+            <div class="profile-head-copy">
+              <h1>个人中心</h1>
+            </div>
+            <button type="button" class="profile-back-btn" @click="openView('overview')">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M14.5 6.5 9 12l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              </svg>
+              返回首页
+            </button>
+          </header>
+
+          <form class="profile-form" @submit.prevent="submitProfile">
+            <div class="profile-layout">
+              <aside class="profile-side">
+                <div class="profile-avatar-panel">
+                  <div class="profile-avatar-ring">
+                    <div class="profile-avatar-preview">
+                      <img v-if="profileAvatarPreview" :src="profileAvatarPreview" alt="" />
+                      <span v-else>{{ profileForm.display_name.slice(0, 1) || "?" }}</span>
+                    </div>
+                  </div>
+                  <button type="button" class="profile-upload-btn" @click="triggerAvatarUpload">更换头像</button>
+                  <small class="profile-upload-hint">PNG / JPG / WEBP / GIF · 最大 2MB</small>
+                  <input
+                    ref="avatarFileInput"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    hidden
+                    @change="onAvatarFileChange"
+                  />
+                </div>
+
+                <div class="profile-meta">
+                  <div class="profile-meta-item">
+                    <span>登录账号</span>
+                    <strong>{{ currentUser?.username || "-" }}</strong>
+                  </div>
+                  <div class="profile-meta-item">
+                    <span>账户角色</span>
+                    <strong>{{ roleLabel(currentUser?.role) }}</strong>
+                  </div>
+                </div>
+              </aside>
+
+              <div class="profile-main">
+                <div class="profile-field-group">
+                  <label class="profile-field">
+                    <span>用户名</span>
+                    <input :value="currentUser?.username || ''" type="text" class="profile-input" disabled />
+                  </label>
+                  <label class="profile-field">
+                    <span>显示名</span>
+                    <input
+                      v-model="profileForm.display_name"
+                      type="text"
+                      class="profile-input"
+                      placeholder="界面展示名称"
+                      autocomplete="off"
+                    />
+                  </label>
+                </div>
+
+                <p v-if="profileFormError" class="profile-error">{{ profileFormError }}</p>
+
+                <div class="profile-actions">
+                  <button type="submit" class="profile-save-btn" :disabled="profileSaving">
+                    {{ profileSaving ? "保存中..." : "保存资料" }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <section v-else-if="activeView === 'rules'" class="view rules-view">
+      <header class="rules-hero">
+        <h1>评测规则</h1>
+        <p class="rules-lead">
+          说明平台如何保存图片对、识别红框、按 IoU 匹配并计算 Precision / Recall / F1 等核心指标。
+        </p>
+      </header>
+
+      <div class="rules-grid">
+        <article class="rules-card rules-card-flow">
+          <div class="rules-card-head">
+            <span class="rules-card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 4h10v2H7V7Zm0 4h10v2H7v-2Zm0 4h7v2H7v-2Z"
+                  fill="currentColor"
+                />
+              </svg>
+            </span>
+            <h2>评测流程</h2>
+          </div>
+          <p class="rules-flow-intro">
+            系统按<strong>违规场景</strong>、<strong>摄像头点位</strong>、<strong>厂商</strong>与<strong>图片对</strong>保存评测记录。每个图片对由标准答案图片与厂商告警图片组成。
+          </p>
+          <div class="rules-flow-track" role="list" aria-label="评测流程图">
+            <div class="rules-flow-step" role="listitem">
+              <div class="rules-flow-step-head">
+                <span class="rules-flow-badge">1</span>
+                <strong>组建样本</strong>
+              </div>
+              <p>上传或选择标准答案图、厂商告警图，组成一对样本。</p>
+            </div>
+            <div class="rules-flow-connector" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+            </div>
+            <div class="rules-flow-step" role="listitem">
+              <div class="rules-flow-step-head">
+                <span class="rules-flow-badge">2</span>
+                <strong>识别红框</strong>
+              </div>
+              <p>Worker 自动识别画面中的红色标识框。</p>
+            </div>
+            <div class="rules-flow-connector" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+            </div>
+            <div class="rules-flow-step" role="listitem">
+              <div class="rules-flow-step-head">
+                <span class="rules-flow-badge">3</span>
+                <strong>框匹配</strong>
+              </div>
+              <p>按任务配置的 IoU 阈值进行框匹配，产出 <em>TP</em> / <em>FP</em> / <em>FN</em>。</p>
+            </div>
+            <div class="rules-flow-connector" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+            </div>
+            <div class="rules-flow-step" role="listitem">
+              <div class="rules-flow-step-head">
+                <span class="rules-flow-badge">4</span>
+                <strong>指标输出</strong>
+              </div>
+              <p>汇总计算 Precision、Recall、F1，并在列表与详情中展示。</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="rules-card rules-card-metrics">
+          <div class="rules-card-head">
+            <span class="rules-card-icon rules-card-icon-metrics" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M4 19V5m0 14h16M8 17V9m4 8V7m4 10v-6"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </span>
+            <h2>指标定义</h2>
+          </div>
+          <div class="rules-metric-tags">
+            <span class="rules-metric-tag rules-metric-tag-tp"><em>TP</em> 匹配成功</span>
+            <span class="rules-metric-tag rules-metric-tag-fp"><em>FP</em> 厂商多报</span>
+            <span class="rules-metric-tag rules-metric-tag-fn"><em>FN</em> 厂商漏报</span>
+          </div>
+          <div class="rules-formula-list">
+            <div class="rules-formula-item">
+              <span class="rules-formula-label">Precision</span>
+              <code>TP ÷ (TP + FP)</code>
+            </div>
+            <div class="rules-formula-item">
+              <span class="rules-formula-label">Recall</span>
+              <code>TP ÷ (TP + FN)</code>
+            </div>
+            <div class="rules-formula-item">
+              <span class="rules-formula-label">F1</span>
+              <code>2 × P × R ÷ (P + R)</code>
+            </div>
+          </div>
+          <p class="rules-footnote">任务列表与详情中的 F1、TP/FP/FN 等指标统一保留两位小数。</p>
+        </article>
+
+        <article class="rules-card rules-card-ref">
+          <div class="rules-card-head">
+            <span class="rules-card-icon rules-card-icon-ref" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M12 3 4 8v8l8 5 8-5V8l-8-5Zm0 3.2 5 3.1v4.2l-5 3.1-5-3.1V9.3l5-3.1Z"
+                  fill="currentColor"
+                />
+              </svg>
+            </span>
+            <h2>参考系说明</h2>
+          </div>
+          <p>
+            参考系默认为<strong>目标参考系</strong>，用于减轻同一帧图片因截图尺寸、拍摄方向或画面位置偏移带来的绝对坐标差异，使跨图对比更稳定。
+          </p>
+          <ul class="rules-bullets">
+            <li>单组调试：可切换标准答案框 / 厂商告警框，支持手动绘制与自动识别。</li>
+            <li>批量评估：按文件名或顺序配对两集图片，批量计算后写入任务记录。</li>
+            <li>红框颜色：标准答案为红色，厂商告警为黄色，便于叠加对比。</li>
+          </ul>
+        </article>
+      </div>
     </section>
   </main>
 
@@ -3439,6 +4533,71 @@ onMounted(() => {
           <button type="submit" class="btn-add-user">保存</button>
         </footer>
       </form>
+    </section>
+  </div>
+
+  <div v-if="vendorModalVisible" class="modal-overlay" @click.self="closeVendorModal">
+    <section class="user-modal" role="dialog" aria-modal="true" aria-label="编辑厂商">
+      <header class="user-modal-head">
+        <h2>编辑厂商</h2>
+        <button type="button" class="modal-close" aria-label="关闭" @click="closeVendorModal">×</button>
+      </header>
+      <form class="user-modal-form" @submit.prevent="saveVendorModal">
+        <label>
+          <span>厂商名称</span>
+          <input v-model="vendorForm.name" type="text" placeholder="如 厂商 A" autocomplete="off" />
+        </label>
+        <label class="vendor-color-field vendor-color-field-modal">
+          <span>标识色</span>
+          <div class="vendor-color-inputs">
+            <input v-model="vendorForm.color" type="color" aria-label="厂商标识色" />
+            <input v-model="vendorForm.color" type="text" placeholder="#1890ff" autocomplete="off" />
+          </div>
+        </label>
+        <p v-if="vendorFormError" class="form-error">{{ vendorFormError }}</p>
+        <footer class="user-modal-actions">
+          <button type="button" class="ghost-btn" @click="closeVendorModal">取消</button>
+          <button type="submit" class="btn-add-user">保存</button>
+        </footer>
+      </form>
+    </section>
+  </div>
+
+  <div v-if="vendorDeleteModalVisible" class="modal-overlay" @click.self="closeDeleteVendorModal">
+    <section class="user-modal delete-modal" role="dialog" aria-modal="true" aria-label="删除厂商确认">
+      <header class="user-modal-head">
+        <h2>删除厂商</h2>
+        <button type="button" class="modal-close" aria-label="关闭" :disabled="vendorDeleteSubmitting" @click="closeDeleteVendorModal">×</button>
+      </header>
+      <div class="delete-modal-body">
+        <p class="delete-warning">确认删除该厂商吗？若已有评测任务关联将无法删除。</p>
+        <div class="delete-task-name">{{ vendorPendingDelete?.name || "-" }}</div>
+      </div>
+      <footer class="user-modal-actions delete-modal-actions">
+        <button type="button" class="ghost-btn" :disabled="vendorDeleteSubmitting" @click="closeDeleteVendorModal">取消</button>
+        <button type="button" class="danger-btn" :disabled="vendorDeleteSubmitting" @click="confirmDeleteVendor">
+          {{ vendorDeleteSubmitting ? "删除中..." : "确认删除" }}
+        </button>
+      </footer>
+    </section>
+  </div>
+
+  <div v-if="deleteModalVisible" class="modal-overlay" @click.self="closeDeleteTaskModal">
+    <section class="user-modal delete-modal" role="dialog" aria-modal="true" aria-label="删除任务确认">
+      <header class="user-modal-head">
+        <h2>删除任务</h2>
+        <button type="button" class="modal-close" aria-label="关闭" :disabled="deleteSubmitting" @click="closeDeleteTaskModal">×</button>
+      </header>
+      <div class="delete-modal-body">
+        <p class="delete-warning">确认删除该任务吗？删除后不可恢复。</p>
+        <div class="delete-task-name">{{ taskPendingDelete?.name || "-" }}</div>
+      </div>
+      <footer class="user-modal-actions delete-modal-actions">
+        <button type="button" class="ghost-btn" :disabled="deleteSubmitting" @click="closeDeleteTaskModal">取消</button>
+        <button type="button" class="danger-btn" :disabled="deleteSubmitting" @click="confirmDeleteTask">
+          {{ deleteSubmitting ? "删除中..." : "确认删除" }}
+        </button>
+      </footer>
     </section>
   </div>
   </template>

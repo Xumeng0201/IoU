@@ -46,6 +46,8 @@ BASE_PROMPTS = [
     "advertisement",
 ]
 
+TARGET_MODEL_MAX_PIXELS = 3_000_000
+
 
 def _prompt_candidates(scenario_name: str | None, category_name: str | None) -> list[str]:
     text = f"{scenario_name or ''} {category_name or ''}"
@@ -110,6 +112,19 @@ def _union_box(boxes: Iterable[Box]) -> Box | None:
     x2 = max(item.x2 for item in rows)
     y2 = max(item.y2 for item in rows)
     return Box(x1, y1, x2 - x1, y2 - y1)
+
+
+def _annotation_fallback_target(annotations: list[Box], prompts: list[str]) -> TargetDetection | None:
+    frame = _union_box(annotations)
+    if frame is None:
+        return None
+    return TargetDetection(
+        frame=frame,
+        label=_context_label("annotation fallback", prompts),
+        confidence=0.0,
+        model="annotation-fallback",
+        prompts=prompts,
+    )
 
 
 def _expand_box(box: Box, image_width: int, image_height: int, factor: float = 1.65) -> Box:
@@ -300,6 +315,8 @@ def detect_violation_target(
 ) -> TargetDetection | None:
     image = _image_from_bytes(image_bytes)
     prompts = _prompt_candidates(scenario_name, category_name)
+    if annotations and image.width * image.height > TARGET_MODEL_MAX_PIXELS:
+        return _annotation_fallback_target(annotations, prompts)
     detections = (
         _model_boxes_near_annotations(image, annotations, prompts)
         + _model_boxes(image, prompts)
@@ -307,7 +324,7 @@ def detect_violation_target(
     )
     target = _choose_target(detections, annotations, image.width, image.height, scenario_name, category_name)
     if target is None:
-        return None
+        return _annotation_fallback_target(annotations, prompts)
     return TargetDetection(
         frame=target.box,
         label=_context_label(target.label, prompts),

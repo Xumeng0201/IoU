@@ -18,6 +18,8 @@ VENDORS = [
     ("厂商 D", "#6d61a4"),
 ]
 
+DEFAULT_VENDOR_NAMES = {name for name, _ in VENDORS}
+
 # 违规场景 -> 可选违规类别
 SCENARIOS = {
     "占道经营": ["占道经营"],
@@ -100,12 +102,36 @@ def _seed_users(db: Session) -> User:
     return default_user
 
 
+def _seed_vendors(db: Session) -> None:
+    """仅在首次安装（厂商表为空）时写入默认厂商，避免用户改名后重启又被补回 A/B/C/D。"""
+    if db.query(Vendor).count() > 0:
+        _cleanup_duplicate_default_vendors(db)
+        return
+
+    for name, color in VENDORS:
+        db.add(Vendor(name=name, color=color))
+
+
+def _cleanup_duplicate_default_vendors(db: Session) -> None:
+    """用户把默认厂商改名后，旧 seed 逻辑会在重启时重复插入 A/B/C/D；清理零任务的重复项。"""
+    default_rows = db.query(Vendor).filter(Vendor.name.in_(DEFAULT_VENDOR_NAMES)).all()
+    if len(default_rows) < len(VENDORS):
+        return
+
+    non_default_count = db.query(Vendor).filter(~Vendor.name.in_(DEFAULT_VENDOR_NAMES)).count()
+    if non_default_count < len(VENDORS):
+        return
+
+    for vendor in default_rows:
+        task_count = db.query(EvaluationTask).filter(EvaluationTask.vendor_id == vendor.id).count()
+        if task_count == 0:
+            db.delete(vendor)
+
+
 def seed_reference_data(db: Session) -> None:
     _seed_users(db)
 
-    for name, color in VENDORS:
-        if not db.query(Vendor).filter(Vendor.name == name).first():
-            db.add(Vendor(name=name, color=color))
+    _seed_vendors(db)
 
     db.flush()
 

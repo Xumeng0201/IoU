@@ -53,16 +53,61 @@ function onForgotPassword() {
           <p>面向多场景、多厂商的视觉算法效果评测与对比分析，助力精准验证与高效决策。</p>
         </div>
         <div class="login-devices" aria-hidden="true">
-          <svg viewBox="0 0 420 132" fill="none" preserveAspectRatio="xMidYMid meet">
+          <svg viewBox="12 0 408 132" fill="none" preserveAspectRatio="xMinYMid meet">
+            <!-- IoU 框对比 -->
             <rect x="12" y="38" width="168" height="88" rx="12" stroke="currentColor" stroke-width="2.5" />
-            <rect x="24" y="50" width="144" height="64" rx="4" fill="currentColor" opacity="0.22" />
-            <circle cx="96" cy="42" r="2.5" fill="currentColor" opacity="0.55" />
-            <rect x="196" y="22" width="108" height="72" rx="8" stroke="currentColor" stroke-width="2.5" />
-            <rect x="206" y="32" width="88" height="48" rx="3" fill="currentColor" opacity="0.22" />
-            <rect x="214" y="92" width="72" height="5" rx="1.5" fill="currentColor" opacity="0.45" />
-            <rect x="322" y="8" width="62" height="116" rx="14" stroke="currentColor" stroke-width="2.5" />
-            <rect x="332" y="22" width="42" height="86" rx="4" fill="currentColor" opacity="0.22" />
-            <circle cx="353" cy="118" r="4.5" fill="currentColor" opacity="0.5" />
+            <rect x="24" y="50" width="144" height="64" rx="4" fill="currentColor" opacity="0.14" />
+            <rect x="38" y="62" width="58" height="42" rx="3" stroke="currentColor" stroke-width="2" fill="currentColor" opacity="0.1" />
+            <rect x="72" y="74" width="58" height="42" rx="3" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="currentColor" opacity="0.06" />
+            <rect x="72" y="74" width="24" height="28" rx="2" fill="currentColor" opacity="0.28" />
+            <path
+              d="M118 66h16M126 58v16"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              opacity="0.45"
+            />
+
+            <!-- P/R/F1 指标 -->
+            <rect x="196" y="22" width="108" height="104" rx="8" stroke="currentColor" stroke-width="2.5" />
+            <line x1="208" y1="114" x2="292" y2="114" stroke="currentColor" stroke-width="1.5" opacity="0.35" />
+            <rect x="212" y="88" width="16" height="26" rx="2" fill="currentColor" opacity="0.32" />
+            <rect x="238" y="74" width="16" height="40" rx="2" fill="currentColor" opacity="0.48" />
+            <rect x="264" y="58" width="16" height="56" rx="2" fill="currentColor" opacity="0.68" />
+            <polyline
+              points="218,98 244,82 270,66"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              opacity="0.55"
+            />
+            <circle cx="270" cy="66" r="3" fill="currentColor" opacity="0.7" />
+
+            <!-- 厂商对比与判定 -->
+            <rect x="322" y="8" width="86" height="116" rx="12" stroke="currentColor" stroke-width="2.5" />
+            <rect x="336" y="24" width="58" height="10" rx="3" fill="currentColor" opacity="0.22" />
+            <rect x="336" y="44" width="46" height="10" rx="3" fill="currentColor" opacity="0.38" />
+            <rect x="336" y="64" width="34" height="10" rx="3" fill="currentColor" opacity="0.54" />
+            <circle cx="350" cy="29" r="4.5" fill="currentColor" opacity="0.35" />
+            <circle cx="350" cy="49" r="4.5" fill="currentColor" opacity="0.35" />
+            <circle cx="350" cy="69" r="4.5" fill="currentColor" opacity="0.35" />
+            <path
+              d="M334 96l5 5 10-10"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              opacity="0.75"
+            />
+            <path
+              d="M378 92l8 8M386 92l-8 8"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              opacity="0.45"
+            />
+            <path d="M348 108h28" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.35" />
           </svg>
         </div>
       </aside>

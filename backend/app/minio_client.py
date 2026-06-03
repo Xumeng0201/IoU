@@ -16,6 +16,7 @@ def _client(endpoint: str) -> Minio:
         access_key=settings.minio_access_key,
         secret_key=settings.minio_secret_key,
         secure=settings.minio_secure,
+        region=settings.minio_region,
     )
 
 
@@ -39,11 +40,11 @@ def presigned_put_url(object_key: str) -> str:
     )
 
 
-def presigned_get_url(object_key: str) -> str:
+def presigned_get_url(object_key: str, *, expires: timedelta = timedelta(hours=2)) -> str:
     return public_client.presigned_get_object(
         settings.minio_bucket,
         object_key,
-        expires=timedelta(hours=2),
+        expires=expires,
     )
 
 

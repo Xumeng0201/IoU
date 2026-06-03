@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends default-libmysqlclient-dev gcc git libglib2.0-0 libgl1 \
+    && apt-get install -y --no-install-recommends default-libmysqlclient-dev gcc git libglib2.0-0 libgl1 tesseract-ocr tesseract-ocr-chi-sim \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

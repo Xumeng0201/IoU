@@ -23,6 +23,26 @@ class OptionOut(BaseModel):
     color: str | None = None
 
 
+class VendorCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    color: str = Field(default="#1890ff", max_length=16)
+
+
+class VendorUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    color: str | None = Field(default=None, max_length=16)
+
+
+class VendorOut(BeijingDatetimeModel):
+    id: int
+    name: str
+    color: str
+    task_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+    updated_by: str | None = None
+
+
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
@@ -42,10 +62,15 @@ class UserUpdate(BaseModel):
     is_active: bool | None = None
 
 
+class ProfileUpdate(BaseModel):
+    display_name: str | None = Field(default=None, min_length=1, max_length=64)
+
+
 class UserOut(BeijingDatetimeModel):
     id: int
     username: str
     display_name: str
+    avatar_url: str | None = None
     role: str
     is_active: bool
     created_at: datetime
@@ -88,8 +113,19 @@ class TaskUpdate(BaseModel):
 
 
 class PairCreate(BaseModel):
-    time_key: str | None = None
+    time_key: str | None = Field(default=None, max_length=64)
+    timestamp_text: str | None = Field(default=None, max_length=64)
     sort_order: int | None = None
+
+
+class PairUpdate(BaseModel):
+    time_key: str | None = Field(default=None, max_length=64)
+    timestamp_text: str | None = Field(default=None, max_length=64)
+    sort_order: int | None = None
+
+
+class PairBulkCreate(BaseModel):
+    pairs: list[PairCreate] = Field(default_factory=list, max_length=100)
 
 
 class PresignUploadIn(BaseModel):
@@ -197,6 +233,7 @@ class MatchOut(BaseModel):
 class PairOut(BaseModel):
     id: int
     time_key: str | None
+    timestamp_text: str | None = None
     sort_order: int
     status: str
     iou: float | None
@@ -269,3 +306,10 @@ class TaskSummaryOut(BeijingDatetimeModel):
     pair_count: int
     created_at: datetime
     updated_at: datetime
+
+
+class TimestampOcrOut(BaseModel):
+    timestamp_text: str = ""
+    ok: bool = False
+    engine: str = "none"
+    message: str | None = None

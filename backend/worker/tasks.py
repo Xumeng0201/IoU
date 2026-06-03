@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from time import sleep
+
 from sqlalchemy import delete
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
@@ -21,6 +24,9 @@ from app.models import (
 )
 from app.target_detector import detect_violation_target
 from worker.celery_app import celery_app
+
+RETRYABLE_MYSQL_ERRORS = {1205, 1213}
+MAX_EVALUATION_ATTEMPTS = 3
 
 
 def _boxes_from_annotations(annotations: list[Annotation]) -> list[Box]:
@@ -61,8 +67,27 @@ def _has_complete_target_frame(
     return target_x is not None and target_y is not None and bool(target_width) and bool(target_height)
 
 
-def _offset_boxes_for_no_match(annotations: list[Annotation]) -> list[Box]:
-    return [Box(item.x + 10_000_000, item.y + 10_000_000, item.width, item.height) for item in annotations]
+def _can_use_global_target_reference(
+    gt_annotations: list[Annotation],
+    vendor_annotations: list[Annotation],
+    pair: TaskPair,
+) -> bool:
+    return (
+        len(gt_annotations) == 1
+        and len(vendor_annotations) == 1
+        and _has_complete_target_frame(
+            pair.gt_target_x,
+            pair.gt_target_y,
+            pair.gt_target_width,
+            pair.gt_target_height,
+        )
+        and _has_complete_target_frame(
+            pair.vendor_target_x,
+            pair.vendor_target_y,
+            pair.vendor_target_width,
+            pair.vendor_target_height,
+        )
+    )
 
 
 def _store_target_frame(pair: TaskPair, role: ImageRole, frame: Box | None) -> None:
@@ -159,9 +184,12 @@ def recompute_task_score(db: Session, task_id: int) -> None:
     if task is None:
         return
 
-    tp = sum(pair.tp for pair in task.pairs)
-    fp = sum(pair.fp for pair in task.pairs)
-    fn = sum(pair.fn for pair in task.pairs)
+    db.flush()
+    pairs = db.query(TaskPair).filter(TaskPair.task_id == task_id).all()
+
+    tp = sum(pair.tp for pair in pairs)
+    fp = sum(pair.fp for pair in pairs)
+    fn = sum(pair.fn for pair in pairs)
     metrics = score_counts(tp, fp, fn)
     score = task.score
     if score is None:
@@ -174,15 +202,38 @@ def recompute_task_score(db: Session, task_id: int) -> None:
     score.precision = metrics["precision"]
     score.recall = metrics["recall"]
     score.f1 = metrics["f1"]
-    score.evaluated_pairs = sum(1 for pair in task.pairs if pair.status == PairStatus.completed)
+    score.evaluated_pairs = sum(1 for pair in pairs if pair.status == PairStatus.completed)
 
-    if task.pairs and all(pair.status == PairStatus.completed for pair in task.pairs):
+    if pairs and all(pair.status == PairStatus.completed for pair in pairs):
         task.status = TaskStatus.completed
-    elif any(pair.status == PairStatus.processing for pair in task.pairs):
+    elif any(pair.status == PairStatus.processing for pair in pairs):
         task.status = TaskStatus.processing
+    elif any(pair.status == PairStatus.failed for pair in pairs):
+        task.status = TaskStatus.failed
+    elif pairs:
+        task.status = TaskStatus.draft
 
 
-def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
+def _is_retryable_db_error(exc: OperationalError) -> bool:
+    args = getattr(getattr(exc, "orig", None), "args", ())
+    code = args[0] if args else None
+    return code in RETRYABLE_MYSQL_ERRORS
+
+
+def _mark_pair_failed(pair_id: int) -> None:
+    db = SessionLocal()
+    try:
+        pair = db.get(TaskPair, pair_id)
+        if pair is None:
+            return
+        pair.status = PairStatus.failed
+        recompute_task_score(db, pair.task_id)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _evaluate_pair_once(pair_id: int) -> dict[str, int | float | str]:
     db = SessionLocal()
     try:
         pair = db.get(TaskPair, pair_id)
@@ -202,19 +253,7 @@ def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
             _maybe_detect_target(pair, ImageRole.gt, gt_annotations)
             _maybe_detect_target(pair, ImageRole.vendor, vendor_annotations)
             db.flush()
-            has_gt_target = _has_complete_target_frame(
-                pair.gt_target_x,
-                pair.gt_target_y,
-                pair.gt_target_width,
-                pair.gt_target_height,
-            )
-            has_vendor_target = _has_complete_target_frame(
-                pair.vendor_target_x,
-                pair.vendor_target_y,
-                pair.vendor_target_width,
-                pair.vendor_target_height,
-            )
-            if has_gt_target and has_vendor_target:
+            if _can_use_global_target_reference(gt_annotations, vendor_annotations, pair):
                 gt_boxes = _target_reference_boxes(
                     gt_annotations,
                     pair.gt_target_x,
@@ -229,10 +268,13 @@ def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
                     pair.vendor_target_width,
                     pair.vendor_target_height,
                 )
+                match_mode = "image"
             else:
+                # Multi-target frames must be compared per candidate; one global union center
+                # would drag unrelated annotations into the same reference frame.
                 gt_boxes = _boxes_from_annotations(gt_annotations)
-                vendor_boxes = _offset_boxes_for_no_match(vendor_annotations)
-            match_mode = "image"
+                vendor_boxes = _boxes_from_annotations(vendor_annotations)
+                match_mode = "target"
         else:
             gt_boxes = _boxes_from_annotations(gt_annotations)
             vendor_boxes = _boxes_from_annotations(vendor_annotations)
@@ -281,14 +323,30 @@ def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
         return {"status": "completed", "pair_id": pair.id, "tp": pair.tp, "fp": pair.fp, "fn": pair.fn, "iou": pair.iou or 0.0}
     except Exception:
         db.rollback()
-        pair = db.get(TaskPair, pair_id)
-        if pair is not None:
-            pair.status = PairStatus.failed
-            pair.task.status = TaskStatus.failed
-            db.commit()
         raise
     finally:
         db.close()
+
+
+def evaluate_pair_sync(pair_id: int) -> dict[str, int | float | str]:
+    last_error: Exception | None = None
+    for attempt in range(1, MAX_EVALUATION_ATTEMPTS + 1):
+        try:
+            return _evaluate_pair_once(pair_id)
+        except OperationalError as exc:
+            last_error = exc
+            if attempt < MAX_EVALUATION_ATTEMPTS and _is_retryable_db_error(exc):
+                sleep(0.4 * attempt)
+                continue
+            break
+        except Exception as exc:
+            last_error = exc
+            break
+
+    _mark_pair_failed(pair_id)
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"评测任务失败: pair_id={pair_id}")
 
 
 @celery_app.task(name="evaluate_pair")

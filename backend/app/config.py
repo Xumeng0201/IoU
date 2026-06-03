@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     minio_secret_key: str = "minioadmin"
     minio_bucket: str = "iou-images"
     minio_secure: bool = False
+    minio_region: str = "us-east-1"
 
     redis_url: str = "redis://127.0.0.1:6380/0"
     cors_origins: str = "http://127.0.0.1:1234,http://localhost:1234"

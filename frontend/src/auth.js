@@ -16,6 +16,7 @@ export function setSession(user) {
       id: user.id,
       username: user.username,
       display_name: user.display_name,
+      avatar_url: user.avatar_url || null,
       role: user.role,
       is_active: user.is_active,
     }),
